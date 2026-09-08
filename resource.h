@@ -1,6 +1,6 @@
 //{{NO_DEPENDENCIES}}
 // Microsoft Visual C++ generated include file.
-// Used by DX11_FFXV.rc
+// Used by FFXV-ImGui-DX11.rc
 //
 #define IDR_WAVE1                       101
 #define IDR_WAVE2                       102

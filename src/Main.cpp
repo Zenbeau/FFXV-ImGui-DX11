@@ -25,7 +25,7 @@
 #include <fstream>   // for std::ifstream
 #include <string>    // for std::string, std::getline
 #include <algorithm> // for std::clamp
-#include "Font.h"
+#include "../ext/assets/Font.h"
 
 // Globals
 HINSTANCE dll_handle;

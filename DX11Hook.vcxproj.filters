@@ -77,7 +77,7 @@
     <ClInclude Include="src\globals.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="src\Font.h">
+    <ClInclude Include="ext\assets\Font.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="resource.h">
@@ -164,7 +164,7 @@
     </Media>
   </ItemGroup>
   <ItemGroup>
-    <ResourceCompile Include="DX11_FFXV.rc">
+    <ResourceCompile Include="FFXV-ImGui-DX11.rc">
       <Filter>Resource Files</Filter>
     </ResourceCompile>
   </ItemGroup>
