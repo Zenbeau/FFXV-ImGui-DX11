@@ -12,6 +12,11 @@
 #include <d3d11.h>
 #pragma comment(lib, "d3d11.lib")
 
+#define DIRECTINPUT_VERSION 0x0800
+#include <dinput.h>
+#pragma comment(lib, "dinput8.lib")
+#pragma comment(lib, "dxguid.lib")
+
 #include <Windows.h>
 #include <iostream>
 #include <vector>
@@ -32,6 +37,135 @@
 HINSTANCE dll_handle;
 bool Detach_ImGui = false;
 bool show = false; // menu toggle. if true, menu is visible when injected. if false, then press hotkey to bring it up
+static RECT previousCursorClip{};
+static bool previousCursorClipValid = false;
+
+using SetCursorPosFn = BOOL(WINAPI*)(int, int);
+using ClipCursorFn = BOOL(WINAPI*)(const RECT*);
+using DirectInputAcquireFn = HRESULT(STDMETHODCALLTYPE*)(IDirectInputDevice8W*);
+using DirectInputGetDeviceStateFn = HRESULT(STDMETHODCALLTYPE*)(IDirectInputDevice8W*, DWORD, LPVOID);
+using DirectInputGetDeviceDataFn = HRESULT(STDMETHODCALLTYPE*)(IDirectInputDevice8W*, DWORD, LPDIDEVICEOBJECTDATA, LPDWORD, DWORD);
+
+static SetCursorPosFn originalSetCursorPos = nullptr;
+static ClipCursorFn originalClipCursor = nullptr;
+static DirectInputAcquireFn originalDirectInputAcquire = nullptr;
+static DirectInputGetDeviceStateFn originalDirectInputGetDeviceState = nullptr;
+static DirectInputGetDeviceDataFn originalDirectInputGetDeviceData = nullptr;
+static DirectInputAcquireFn originalMouseAcquire = nullptr;
+static DirectInputGetDeviceStateFn originalMouseGetDeviceState = nullptr;
+static DirectInputGetDeviceDataFn originalMouseGetDeviceData = nullptr;
+
+BOOL WINAPI detourSetCursorPos(int x, int y)
+{
+	return show ? TRUE : originalSetCursorPos(x, y);
+}
+
+BOOL WINAPI detourClipCursor(const RECT* clipRect)
+{
+	return show ? TRUE : originalClipCursor(clipRect);
+}
+
+HRESULT STDMETHODCALLTYPE detourDirectInputAcquire(IDirectInputDevice8W* device)
+{
+	return show ? DI_OK : originalDirectInputAcquire(device);
+}
+
+HRESULT STDMETHODCALLTYPE detourDirectInputGetDeviceState(IDirectInputDevice8W* device, DWORD dataSize, LPVOID data)
+{
+	if (!show)
+		return originalDirectInputGetDeviceState(device, dataSize, data);
+
+	device->Unacquire();
+	if (data && dataSize)
+		ZeroMemory(data, dataSize);
+	return DI_OK;
+}
+
+HRESULT STDMETHODCALLTYPE detourDirectInputGetDeviceData(IDirectInputDevice8W* device, DWORD objectDataSize, LPDIDEVICEOBJECTDATA objectData, LPDWORD objectCount, DWORD flags)
+{
+	if (!show)
+		return originalDirectInputGetDeviceData(device, objectDataSize, objectData, objectCount, flags);
+
+	device->Unacquire();
+	if (objectCount)
+		*objectCount = 0;
+	return DI_OK;
+}
+
+HRESULT STDMETHODCALLTYPE detourMouseAcquire(IDirectInputDevice8W* device)
+{
+	return show ? DI_OK : originalMouseAcquire(device);
+}
+
+HRESULT STDMETHODCALLTYPE detourMouseGetDeviceState(IDirectInputDevice8W* device, DWORD dataSize, LPVOID data)
+{
+	if (!show)
+		return originalMouseGetDeviceState(device, dataSize, data);
+
+	device->Unacquire();
+	if (data && dataSize)
+		ZeroMemory(data, dataSize);
+	return DI_OK;
+}
+
+HRESULT STDMETHODCALLTYPE detourMouseGetDeviceData(IDirectInputDevice8W* device, DWORD objectDataSize, LPDIDEVICEOBJECTDATA objectData, LPDWORD objectCount, DWORD flags)
+{
+	if (!show)
+		return originalMouseGetDeviceData(device, objectDataSize, objectData, objectCount, flags);
+
+	device->Unacquire();
+	if (objectCount)
+		*objectCount = 0;
+	return DI_OK;
+}
+
+bool CreateInputHooks()
+{
+	if (MH_CreateHook(reinterpret_cast<LPVOID>(&SetCursorPos), &detourSetCursorPos, reinterpret_cast<LPVOID*>(&originalSetCursorPos)) != MH_OK)
+		return false;
+	if (MH_CreateHook(reinterpret_cast<LPVOID>(&ClipCursor), &detourClipCursor, reinterpret_cast<LPVOID*>(&originalClipCursor)) != MH_OK)
+		return false;
+
+	IDirectInput8W* directInput = nullptr;
+	IDirectInputDevice8W* keyboardDevice = nullptr;
+	IDirectInputDevice8W* mouseDevice = nullptr;
+	if (FAILED(DirectInput8Create(dll_handle, DIRECTINPUT_VERSION, IID_IDirectInput8W, reinterpret_cast<void**>(&directInput), nullptr)))
+		return false;
+
+	const HRESULT createDeviceResult = directInput->CreateDevice(GUID_SysKeyboard, &keyboardDevice, nullptr);
+	if (FAILED(createDeviceResult))
+	{
+		directInput->Release();
+		return false;
+	}
+
+	const HRESULT createMouseResult = directInput->CreateDevice(GUID_SysMouse, &mouseDevice, nullptr);
+	if (FAILED(createMouseResult))
+	{
+		keyboardDevice->Release();
+		directInput->Release();
+		return false;
+	}
+
+	void** keyboardVtable = *reinterpret_cast<void***>(keyboardDevice);
+	void** mouseVtable = *reinterpret_cast<void***>(mouseDevice);
+	bool hooksCreated =
+		MH_CreateHook(keyboardVtable[7], &detourDirectInputAcquire, reinterpret_cast<LPVOID*>(&originalDirectInputAcquire)) == MH_OK &&
+		MH_CreateHook(keyboardVtable[9], &detourDirectInputGetDeviceState, reinterpret_cast<LPVOID*>(&originalDirectInputGetDeviceState)) == MH_OK &&
+		MH_CreateHook(keyboardVtable[10], &detourDirectInputGetDeviceData, reinterpret_cast<LPVOID*>(&originalDirectInputGetDeviceData)) == MH_OK;
+
+	if (hooksCreated && mouseVtable[7] != keyboardVtable[7])
+		hooksCreated = MH_CreateHook(mouseVtable[7], &detourMouseAcquire, reinterpret_cast<LPVOID*>(&originalMouseAcquire)) == MH_OK;
+	if (hooksCreated && mouseVtable[9] != keyboardVtable[9])
+		hooksCreated = MH_CreateHook(mouseVtable[9], &detourMouseGetDeviceState, reinterpret_cast<LPVOID*>(&originalMouseGetDeviceState)) == MH_OK;
+	if (hooksCreated && mouseVtable[10] != keyboardVtable[10])
+		hooksCreated = MH_CreateHook(mouseVtable[10], &detourMouseGetDeviceData, reinterpret_cast<LPVOID*>(&originalMouseGetDeviceData)) == MH_OK;
+
+	mouseDevice->Release();
+	keyboardDevice->Release();
+	directInput->Release();
+	return hooksCreated;
+}
 
 // Gets "ffxv_s.exe" base module address
 HMODULE hModule = GetModuleHandle(NULL);
@@ -594,40 +728,11 @@ LRESULT __stdcall WndProc(const HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 	
 	ImGui_ImplWin32_WndProcHandler(hWnd, uMsg, wParam, lParam);
 	
-	if (show)
+	if (show && ((uMsg >= WM_KEYFIRST && uMsg <= WM_KEYLAST)
+		|| (uMsg >= WM_MOUSEFIRST && uMsg <= WM_MOUSELAST)
+		|| uMsg == WM_INPUT))
 	{
-		switch (uMsg)
-		{
-			case WM_KEYDOWN:
-			{
-				return 0;
-			}
-
-			case WM_LBUTTONDOWN:
-			{
-				return 0;
-			}
-
-			case WM_RBUTTONDOWN:
-			{
-				return 0;
-			}
-
-			case WM_MOUSEWHEEL:
-			{
-				return 0;
-			}
-
-			case WM_MOUSEMOVE:
-			{
-				return 0;
-			}
-
-			case WM_INPUT:
-			{
-				return 0;
-			}
-		}
+		return 0;
 	}
 	const auto result = CallWindowProc(oWndProc, hWnd, uMsg, wParam, lParam);
 	return result;
@@ -702,6 +807,18 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 	if (GetAsyncKeyState(VK_INSERT) & 1)
 	{
 		show = !show;
+		if (show)
+		{
+			previousCursorClipValid = GetClipCursor(&previousCursorClip) != FALSE;
+			if (originalClipCursor)
+				originalClipCursor(nullptr);
+			ReleaseCapture();
+		}
+		else if (previousCursorClipValid && originalClipCursor)
+		{
+			originalClipCursor(&previousCursorClip);
+			previousCursorClipValid = false;
+		}
 	}
 		
 	if (!GetAsyncKeyState(VK_MENU) & 1)
@@ -1004,7 +1121,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 
 	ImGui::NewFrame();
 
-	//ImGui::GetIO().MouseDrawCursor = show;
+			ImGui::GetIO().MouseDrawCursor = show;
 	if (show)
 	{
 		ImGui::SetNextWindowSize(ImVec2(1000, 1000), ImGuiCond_FirstUseEver);
@@ -1015,6 +1132,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 				
 		if (ImGui::Begin("Final Fantasy XV (ImGui Trainer)", NULL, ImGuiWindowFlags_NoCollapse))
 		{
+			fontManager.PushContentTextColor();
 			
 			float defaultHeight = ImGui::GetFrameHeight();
 			float scale = fontManager.GetCurrentFontSize() / 35.0f;
@@ -1624,12 +1742,6 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					ImGui::EndTabItem();
 				}
 
-				if (ImGui::BeginTabItem("Notes"))
-				{
-					ImGui::Text("Press F1 to bring up the mouse cursor. If you experience crashes, I suggest deactivating all cheats before loading a saved game.");
-					ImGui::EndTabItem();
-				}
-				
 				if (ImGui::BeginTabItem("Misc"))
 				{
 					fontManager.FontCombo(dll_handle);
@@ -1637,8 +1749,15 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					ImGui::EndTabItem();
 				}
 
+				if (ImGui::BeginTabItem("Notes"))
+				{
+					ImGui::Text("If you experience crashes, I suggest deactivating all cheats before loading a saved game.");
+					ImGui::EndTabItem();
+				}
+
 				ImGui::EndTabBar();
 			}
+			ImGui::PopStyleColor();
 			ImGui::PopStyleColor(appearanceStyleColorCount);
 
 			ImGui::End();
@@ -1813,11 +1932,19 @@ int WINAPI main()
 		return 1;
 	}
 
-	if (MH_CreateHook(reinterpret_cast<void**>(p_present_target), &detour_present, reinterpret_cast<void**>(&p_present)) != MH_OK) {
+	if (!CreateInputHooks())
+	{
+		MH_Uninitialize();
 		return 1;
 	}
 
-	if (MH_EnableHook(p_present_target) != MH_OK) {
+	if (MH_CreateHook(reinterpret_cast<void**>(p_present_target), &detour_present, reinterpret_cast<void**>(&p_present)) != MH_OK) {
+		MH_Uninitialize();
+		return 1;
+	}
+
+	if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
+		MH_Uninitialize();
 		return 1;
 	}
 		
