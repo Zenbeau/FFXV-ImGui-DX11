@@ -14,10 +14,12 @@
 
 #define DIRECTINPUT_VERSION 0x0800
 #include <dinput.h>
+#include <Xinput.h>
 #pragma comment(lib, "dinput8.lib")
 #pragma comment(lib, "dxguid.lib")
 
 #include <Windows.h>
+#include <TlHelp32.h>
 #include <iostream>
 #include <vector>
 #include <cstdint>
@@ -30,6 +32,8 @@
 #include <fstream>   // for std::ifstream
 #include <string>    // for std::string, std::getline
 #include <algorithm> // for std::clamp
+#include <cstring>   // memset, memcpy
+#include <intrin.h>  // _ReturnAddress for controller caller filtering
 #include "../ext/assets/Font.h"
 #include "appearance.h"
 
@@ -37,135 +41,6 @@
 HINSTANCE dll_handle;
 bool Detach_ImGui = false;
 bool show = false; // menu toggle. if true, menu is visible when injected. if false, then press hotkey to bring it up
-static RECT previousCursorClip{};
-static bool previousCursorClipValid = false;
-
-using SetCursorPosFn = BOOL(WINAPI*)(int, int);
-using ClipCursorFn = BOOL(WINAPI*)(const RECT*);
-using DirectInputAcquireFn = HRESULT(STDMETHODCALLTYPE*)(IDirectInputDevice8W*);
-using DirectInputGetDeviceStateFn = HRESULT(STDMETHODCALLTYPE*)(IDirectInputDevice8W*, DWORD, LPVOID);
-using DirectInputGetDeviceDataFn = HRESULT(STDMETHODCALLTYPE*)(IDirectInputDevice8W*, DWORD, LPDIDEVICEOBJECTDATA, LPDWORD, DWORD);
-
-static SetCursorPosFn originalSetCursorPos = nullptr;
-static ClipCursorFn originalClipCursor = nullptr;
-static DirectInputAcquireFn originalDirectInputAcquire = nullptr;
-static DirectInputGetDeviceStateFn originalDirectInputGetDeviceState = nullptr;
-static DirectInputGetDeviceDataFn originalDirectInputGetDeviceData = nullptr;
-static DirectInputAcquireFn originalMouseAcquire = nullptr;
-static DirectInputGetDeviceStateFn originalMouseGetDeviceState = nullptr;
-static DirectInputGetDeviceDataFn originalMouseGetDeviceData = nullptr;
-
-BOOL WINAPI detourSetCursorPos(int x, int y)
-{
-	return show ? TRUE : originalSetCursorPos(x, y);
-}
-
-BOOL WINAPI detourClipCursor(const RECT* clipRect)
-{
-	return show ? TRUE : originalClipCursor(clipRect);
-}
-
-HRESULT STDMETHODCALLTYPE detourDirectInputAcquire(IDirectInputDevice8W* device)
-{
-	return show ? DI_OK : originalDirectInputAcquire(device);
-}
-
-HRESULT STDMETHODCALLTYPE detourDirectInputGetDeviceState(IDirectInputDevice8W* device, DWORD dataSize, LPVOID data)
-{
-	if (!show)
-		return originalDirectInputGetDeviceState(device, dataSize, data);
-
-	device->Unacquire();
-	if (data && dataSize)
-		ZeroMemory(data, dataSize);
-	return DI_OK;
-}
-
-HRESULT STDMETHODCALLTYPE detourDirectInputGetDeviceData(IDirectInputDevice8W* device, DWORD objectDataSize, LPDIDEVICEOBJECTDATA objectData, LPDWORD objectCount, DWORD flags)
-{
-	if (!show)
-		return originalDirectInputGetDeviceData(device, objectDataSize, objectData, objectCount, flags);
-
-	device->Unacquire();
-	if (objectCount)
-		*objectCount = 0;
-	return DI_OK;
-}
-
-HRESULT STDMETHODCALLTYPE detourMouseAcquire(IDirectInputDevice8W* device)
-{
-	return show ? DI_OK : originalMouseAcquire(device);
-}
-
-HRESULT STDMETHODCALLTYPE detourMouseGetDeviceState(IDirectInputDevice8W* device, DWORD dataSize, LPVOID data)
-{
-	if (!show)
-		return originalMouseGetDeviceState(device, dataSize, data);
-
-	device->Unacquire();
-	if (data && dataSize)
-		ZeroMemory(data, dataSize);
-	return DI_OK;
-}
-
-HRESULT STDMETHODCALLTYPE detourMouseGetDeviceData(IDirectInputDevice8W* device, DWORD objectDataSize, LPDIDEVICEOBJECTDATA objectData, LPDWORD objectCount, DWORD flags)
-{
-	if (!show)
-		return originalMouseGetDeviceData(device, objectDataSize, objectData, objectCount, flags);
-
-	device->Unacquire();
-	if (objectCount)
-		*objectCount = 0;
-	return DI_OK;
-}
-
-bool CreateInputHooks()
-{
-	if (MH_CreateHook(reinterpret_cast<LPVOID>(&SetCursorPos), &detourSetCursorPos, reinterpret_cast<LPVOID*>(&originalSetCursorPos)) != MH_OK)
-		return false;
-	if (MH_CreateHook(reinterpret_cast<LPVOID>(&ClipCursor), &detourClipCursor, reinterpret_cast<LPVOID*>(&originalClipCursor)) != MH_OK)
-		return false;
-
-	IDirectInput8W* directInput = nullptr;
-	IDirectInputDevice8W* keyboardDevice = nullptr;
-	IDirectInputDevice8W* mouseDevice = nullptr;
-	if (FAILED(DirectInput8Create(dll_handle, DIRECTINPUT_VERSION, IID_IDirectInput8W, reinterpret_cast<void**>(&directInput), nullptr)))
-		return false;
-
-	const HRESULT createDeviceResult = directInput->CreateDevice(GUID_SysKeyboard, &keyboardDevice, nullptr);
-	if (FAILED(createDeviceResult))
-	{
-		directInput->Release();
-		return false;
-	}
-
-	const HRESULT createMouseResult = directInput->CreateDevice(GUID_SysMouse, &mouseDevice, nullptr);
-	if (FAILED(createMouseResult))
-	{
-		keyboardDevice->Release();
-		directInput->Release();
-		return false;
-	}
-
-	void** keyboardVtable = *reinterpret_cast<void***>(keyboardDevice);
-	void** mouseVtable = *reinterpret_cast<void***>(mouseDevice);
-	bool hooksCreated =
-		MH_CreateHook(keyboardVtable[7], &detourDirectInputAcquire, reinterpret_cast<LPVOID*>(&originalDirectInputAcquire)) == MH_OK &&
-		MH_CreateHook(keyboardVtable[9], &detourDirectInputGetDeviceState, reinterpret_cast<LPVOID*>(&originalDirectInputGetDeviceState)) == MH_OK &&
-		MH_CreateHook(keyboardVtable[10], &detourDirectInputGetDeviceData, reinterpret_cast<LPVOID*>(&originalDirectInputGetDeviceData)) == MH_OK;
-
-	if (hooksCreated && mouseVtable[7] != keyboardVtable[7])
-		hooksCreated = MH_CreateHook(mouseVtable[7], &detourMouseAcquire, reinterpret_cast<LPVOID*>(&originalMouseAcquire)) == MH_OK;
-	if (hooksCreated && mouseVtable[9] != keyboardVtable[9])
-		hooksCreated = MH_CreateHook(mouseVtable[9], &detourMouseGetDeviceState, reinterpret_cast<LPVOID*>(&originalMouseGetDeviceState)) == MH_OK;
-	if (hooksCreated && mouseVtable[10] != keyboardVtable[10])
-		hooksCreated = MH_CreateHook(mouseVtable[10], &detourMouseGetDeviceData, reinterpret_cast<LPVOID*>(&originalMouseGetDeviceData)) == MH_OK;
-
-	mouseDevice->Release();
-	keyboardDevice->Release();
-	directInput->Release();
-	return hooksCreated;
-}
 
 // Gets "ffxv_s.exe" base module address
 HMODULE hModule = GetModuleHandle(NULL);
@@ -347,6 +222,7 @@ bool Far_Hook(void* hookAddress, void* functionA, size_t len)
 
 	DWORD temp;
 	VirtualProtect(hookAddress, len, protection, &temp);
+	FlushInstructionCache(GetCurrentProcess(), hookAddress, len);
 
 	return true;
 }
@@ -361,6 +237,53 @@ void setmemory_back(void* AddressHere, BYTE* value, unsigned int Length)
 
 	DWORD Temporary;
 	VirtualProtect(AddressHere, Length, Protector, &Temporary);
+	FlushInstructionCache(GetCurrentProcess(), AddressHere, Length);
+}
+
+// Pause other game threads while multi-byte hooks are restored during unload.
+static std::vector<HANDLE> SuspendOtherProcessThreads()
+{
+	std::vector<HANDLE> suspendedThreads;
+	const DWORD processId = GetCurrentProcessId();
+	const DWORD currentThreadId = GetCurrentThreadId();
+	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+	if (snapshot == INVALID_HANDLE_VALUE)
+		return suspendedThreads;
+
+	THREADENTRY32 entry{};
+	entry.dwSize = sizeof(entry);
+	if (Thread32First(snapshot, &entry))
+	{
+		do
+		{
+			if (entry.th32OwnerProcessID != processId || entry.th32ThreadID == currentThreadId)
+				continue;
+
+			HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME, FALSE, entry.th32ThreadID);
+			if (!thread)
+				continue;
+			if (SuspendThread(thread) == static_cast<DWORD>(-1))
+			{
+				CloseHandle(thread);
+				continue;
+			}
+			suspendedThreads.push_back(thread);
+		} while (Thread32Next(snapshot, &entry));
+	}
+
+	CloseHandle(snapshot);
+	return suspendedThreads;
+}
+
+// Resume and close every thread handle opened by SuspendOtherProcessThreads.
+static void ResumeProcessThreads(std::vector<HANDLE>& threads)
+{
+	for (HANDLE thread : threads)
+	{
+		ResumeThread(thread);
+		CloseHandle(thread);
+	}
+	threads.clear();
 }
 
 namespace mem
@@ -546,6 +469,203 @@ void decrease_Time_Of_Day()
 	}
 }
 
+static RECT previousCursorClip{};
+static bool previousCursorClipValid = false;
+
+using SetCursorPosFn = BOOL(WINAPI*)(int, int);
+using ClipCursorFn = BOOL(WINAPI*)(const RECT*);
+using DirectInputAcquireFn = HRESULT(STDMETHODCALLTYPE*)(IDirectInputDevice8W*);
+using DirectInputGetDeviceStateFn = HRESULT(STDMETHODCALLTYPE*)(IDirectInputDevice8W*, DWORD, LPVOID);
+using DirectInputGetDeviceDataFn = HRESULT(STDMETHODCALLTYPE*)(IDirectInputDevice8W*, DWORD, LPDIDEVICEOBJECTDATA, LPDWORD, DWORD);
+using XInputGetStateFn = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
+
+static SetCursorPosFn originalSetCursorPos = nullptr;
+static ClipCursorFn originalClipCursor = nullptr;
+static DirectInputAcquireFn originalDirectInputAcquire = nullptr;
+static DirectInputGetDeviceStateFn originalDirectInputGetDeviceState = nullptr;
+static DirectInputGetDeviceDataFn originalDirectInputGetDeviceData = nullptr;
+static DirectInputAcquireFn originalMouseAcquire = nullptr;
+static DirectInputGetDeviceStateFn originalMouseGetDeviceState = nullptr;
+static DirectInputGetDeviceDataFn originalMouseGetDeviceData = nullptr;
+static XInputGetStateFn originalXInputGetState = nullptr;
+static HMODULE xinputModule = nullptr;
+static bool xinputModuleLoadedByTrainer = false;
+
+static bool IsMainExecutableCaller(const void* returnAddress)
+{
+	auto* dosHeader = reinterpret_cast<const IMAGE_DOS_HEADER*>(moduleBase);
+	if (!dosHeader || dosHeader->e_magic != IMAGE_DOS_SIGNATURE)
+		return false;
+	const auto* ntHeaders = reinterpret_cast<const IMAGE_NT_HEADERS64*>(
+		moduleBase + dosHeader->e_lfanew);
+	if (ntHeaders->Signature != IMAGE_NT_SIGNATURE)
+		return false;
+	const uintptr_t caller = reinterpret_cast<uintptr_t>(returnAddress);
+	return caller >= moduleBase &&
+		caller < moduleBase + ntHeaders->OptionalHeader.SizeOfImage;
+}
+
+// CONTROLLER INPUT CAPTURE (XInput): while the ImGui menu is open, keep the
+// real controller state for ImGui/trainer callers but return a neutral state
+// to calls originating inside ffxv_s.exe. Closing the menu restores normal
+// gameplay controller input immediately.
+DWORD WINAPI detourXInputGetState(DWORD userIndex, XINPUT_STATE* state)
+{
+	const DWORD result = originalXInputGetState(userIndex, state);
+	if (show && result == ERROR_SUCCESS && state && IsMainExecutableCaller(_ReturnAddress()))
+		ZeroMemory(state, sizeof(*state));
+	return result;
+}
+
+static bool CreateXInputHook()
+{
+	xinputModule = GetModuleHandleW(L"XINPUT9_1_0.dll");
+	if (!xinputModule)
+	{
+		xinputModule = LoadLibraryW(L"XINPUT9_1_0.dll");
+		xinputModuleLoadedByTrainer = xinputModule != nullptr;
+	}
+	if (!xinputModule)
+		return false;
+	void* target = reinterpret_cast<void*>(GetProcAddress(xinputModule, "XInputGetState"));
+	return target && MH_CreateHook(target, &detourXInputGetState,
+		reinterpret_cast<LPVOID*>(&originalXInputGetState)) == MH_OK;
+}
+
+static void ReleaseTrainerXInputModule()
+{
+	if (xinputModuleLoadedByTrainer && xinputModule)
+		FreeLibrary(xinputModule);
+	xinputModule = nullptr;
+	xinputModuleLoadedByTrainer = false;
+}
+
+// MOUSE CURSOR CAPTURE (Win32): prevent the game from repositioning or
+// re-clipping the cursor while the ImGui menu is open.
+BOOL WINAPI detourSetCursorPos(int x, int y)
+{
+	return show ? TRUE : originalSetCursorPos(x, y);
+}
+
+BOOL WINAPI detourClipCursor(const RECT* clipRect)
+{
+	return show ? TRUE : originalClipCursor(clipRect);
+}
+
+// KEYBOARD INPUT CAPTURE (DirectInput): while the ImGui menu is open, stop
+// the game from reacquiring the keyboard and return empty key state/data.
+// ImGui still receives keyboard messages through WndProc below.
+HRESULT STDMETHODCALLTYPE detourDirectInputAcquire(IDirectInputDevice8W* device)
+{
+	return show ? DI_OK : originalDirectInputAcquire(device);
+}
+
+HRESULT STDMETHODCALLTYPE detourDirectInputGetDeviceState(IDirectInputDevice8W* device, DWORD dataSize, LPVOID data)
+{
+	if (!show)
+		return originalDirectInputGetDeviceState(device, dataSize, data);
+
+	device->Unacquire();
+	if (data && dataSize)
+		ZeroMemory(data, dataSize);
+	return DI_OK;
+}
+
+HRESULT STDMETHODCALLTYPE detourDirectInputGetDeviceData(IDirectInputDevice8W* device, DWORD objectDataSize, LPDIDEVICEOBJECTDATA objectData, LPDWORD objectCount, DWORD flags)
+{
+	if (!show)
+		return originalDirectInputGetDeviceData(device, objectDataSize, objectData, objectCount, flags);
+
+	device->Unacquire();
+	if (objectCount)
+		*objectCount = 0;
+	return DI_OK;
+}
+
+// MOUSE INPUT CAPTURE (DirectInput): while the ImGui menu is open, stop the
+// game from reacquiring the mouse and return empty mouse state/data.
+// ImGui still receives mouse messages through WndProc below.
+HRESULT STDMETHODCALLTYPE detourMouseAcquire(IDirectInputDevice8W* device)
+{
+	return show ? DI_OK : originalMouseAcquire(device);
+}
+
+HRESULT STDMETHODCALLTYPE detourMouseGetDeviceState(IDirectInputDevice8W* device, DWORD dataSize, LPVOID data)
+{
+	if (!show)
+		return originalMouseGetDeviceState(device, dataSize, data);
+
+	device->Unacquire();
+	if (data && dataSize)
+		ZeroMemory(data, dataSize);
+	return DI_OK;
+}
+
+HRESULT STDMETHODCALLTYPE detourMouseGetDeviceData(IDirectInputDevice8W* device, DWORD objectDataSize, LPDIDEVICEOBJECTDATA objectData, LPDWORD objectCount, DWORD flags)
+{
+	if (!show)
+		return originalMouseGetDeviceData(device, objectDataSize, objectData, objectCount, flags);
+
+	device->Unacquire();
+	if (objectCount)
+		*objectCount = 0;
+	return DI_OK;
+}
+
+bool CreateInputHooks()
+{
+	// Controller: hook XINPUT9_1_0!XInputGetState.
+	if (!CreateXInputHook())
+		return false;
+	// Mouse: block game-driven cursor warping and clipping while the menu is open.
+	if (MH_CreateHook(reinterpret_cast<LPVOID>(&SetCursorPos), &detourSetCursorPos, reinterpret_cast<LPVOID*>(&originalSetCursorPos)) != MH_OK)
+		return false;
+	if (MH_CreateHook(reinterpret_cast<LPVOID>(&ClipCursor), &detourClipCursor, reinterpret_cast<LPVOID*>(&originalClipCursor)) != MH_OK)
+		return false;
+
+	IDirectInput8W* directInput = nullptr;
+	IDirectInputDevice8W* keyboardDevice = nullptr;
+	IDirectInputDevice8W* mouseDevice = nullptr;
+	if (FAILED(DirectInput8Create(dll_handle, DIRECTINPUT_VERSION, IID_IDirectInput8W, reinterpret_cast<void**>(&directInput), nullptr)))
+		return false;
+
+	const HRESULT createDeviceResult = directInput->CreateDevice(GUID_SysKeyboard, &keyboardDevice, nullptr);
+	if (FAILED(createDeviceResult))
+	{
+		directInput->Release();
+		return false;
+	}
+
+	const HRESULT createMouseResult = directInput->CreateDevice(GUID_SysMouse, &mouseDevice, nullptr);
+	if (FAILED(createMouseResult))
+	{
+		keyboardDevice->Release();
+		directInput->Release();
+		return false;
+	}
+
+	void** keyboardVtable = *reinterpret_cast<void***>(keyboardDevice);
+	void** mouseVtable = *reinterpret_cast<void***>(mouseDevice);
+	// Keyboard: DirectInput Acquire/GetDeviceState/GetDeviceData hooks.
+	bool hooksCreated =
+		MH_CreateHook(keyboardVtable[7], &detourDirectInputAcquire, reinterpret_cast<LPVOID*>(&originalDirectInputAcquire)) == MH_OK &&
+		MH_CreateHook(keyboardVtable[9], &detourDirectInputGetDeviceState, reinterpret_cast<LPVOID*>(&originalDirectInputGetDeviceState)) == MH_OK &&
+		MH_CreateHook(keyboardVtable[10], &detourDirectInputGetDeviceData, reinterpret_cast<LPVOID*>(&originalDirectInputGetDeviceData)) == MH_OK;
+
+	// Mouse: install separate DirectInput hooks when its vtable entries are not
+	// shared with the keyboard device implementation.
+	if (hooksCreated && mouseVtable[7] != keyboardVtable[7])
+		hooksCreated = MH_CreateHook(mouseVtable[7], &detourMouseAcquire, reinterpret_cast<LPVOID*>(&originalMouseAcquire)) == MH_OK;
+	if (hooksCreated && mouseVtable[9] != keyboardVtable[9])
+		hooksCreated = MH_CreateHook(mouseVtable[9], &detourMouseGetDeviceState, reinterpret_cast<LPVOID*>(&originalMouseGetDeviceState)) == MH_OK;
+	if (hooksCreated && mouseVtable[10] != keyboardVtable[10])
+		hooksCreated = MH_CreateHook(mouseVtable[10], &detourMouseGetDeviceData, reinterpret_cast<LPVOID*>(&originalMouseGetDeviceData)) == MH_OK;
+
+	mouseDevice->Release();
+	keyboardDevice->Release();
+	directInput->Release();
+	return hooksCreated;
+}
 
 // Hook into rendering process of DirectX | Retrieve function pointer to 'present' function which is used for DirectX apps
 typedef long(__stdcall* present)(IDXGISwapChain*, UINT, UINT);
@@ -728,6 +848,8 @@ LRESULT __stdcall WndProc(const HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 	
 	ImGui_ImplWin32_WndProcHandler(hWnd, uMsg, wParam, lParam);
 	
+	// KEYBOARD + MOUSE MESSAGE CAPTURE (Win32): ImGui processes these messages
+	// first; when the menu is open they are not forwarded to the game WndProc.
 	if (show && ((uMsg >= WM_KEYFIRST && uMsg <= WM_KEYLAST)
 		|| (uMsg >= WM_MOUSEFIRST && uMsg <= WM_MOUSELAST)
 		|| uMsg == WM_INPUT))
@@ -1749,6 +1871,11 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					ImGui::EndTabItem();
 				}
 
+				if (ImGui::BeginTabItem("Spawn Entity"))
+				{
+					ImGui::EndTabItem();
+				}
+
 				if (ImGui::BeginTabItem("Notes"))
 				{
 					ImGui::Text("If you experience crashes, I suggest deactivating all cheats before loading a saved game.");
@@ -1794,6 +1921,10 @@ void Shutdown()
 	{
 		return;
 	}
+	ReleaseTrainerXInputModule(); // Release XInput only if this trainer loaded it.
+
+	// Prevent game threads from executing hooks while their bytes are restored.
+	auto suspendedThreads = SuspendOtherProcessThreads();
 
 	// ******* Restore bytes back when uninjecting cheat ******** //
 
@@ -1904,6 +2035,8 @@ void Shutdown()
 	/*uintptr_t module_address2 = moduleBase + 0x3B78D7;
 	setmemory_back((void*)module_address2, (BYTE*)"\x48\x8B\x0B\x48\x8B\x01\x48\x83\xC4\x20\x5B\x48\xFF\x60\x30", 15);*/
 
+	ResumeProcessThreads(suspendedThreads);
+
 	ImGui_ImplDX11_Shutdown();
 	ImGui_ImplWin32_Shutdown();
 	ImGui::DestroyContext();
@@ -1932,19 +2065,23 @@ int WINAPI main()
 		return 1;
 	}
 
+	// Install the keyboard, mouse, and controller menu-capture hooks.
 	if (!CreateInputHooks())
 	{
 		MH_Uninitialize();
+		ReleaseTrainerXInputModule(); // Undo partial input setup.
 		return 1;
 	}
 
 	if (MH_CreateHook(reinterpret_cast<void**>(p_present_target), &detour_present, reinterpret_cast<void**>(&p_present)) != MH_OK) {
 		MH_Uninitialize();
+		ReleaseTrainerXInputModule(); // Undo input setup on render-hook failure.
 		return 1;
 	}
 
 	if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
 		MH_Uninitialize();
+		ReleaseTrainerXInputModule(); // Undo input setup if hooks cannot start.
 		return 1;
 	}
 		

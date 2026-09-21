@@ -9,11 +9,9 @@ EXTERN pCoords : QWORD
 
 getPlayerCoords PROC
 newmemM:
-  cmp byte ptr [speed2_Flag],0
-  je originalcodeM
   cmp dword ptr [rcx+134h],1
   jne originalcodeM
-  mov [pCoords],rcx    ;injection copy
+  mov [pCoords],rcx
 
 originalcodeM:
   addps xmm4,xmm0
