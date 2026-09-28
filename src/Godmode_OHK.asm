@@ -8,6 +8,9 @@ ALIGN 16
 
 EXTERN moduleBase : QWORD
 EXTERN JumpBack0 : QWORD
+EXTERN JumpBackMaxHealth : QWORD
+EXTERN godmodeHealthHookHits : DWORD
+EXTERN godmodeMaxHealthHookHits : DWORD
 EXTERN godmode_Flag : BYTE
 EXTERN ohk_Flag : BYTE
 EXTERN damage_Flag : BYTE
@@ -30,7 +33,9 @@ newmemA:
 godmode:
   cmp byte ptr [godmode_Flag], 0
   je originalcodeA
+  inc dword ptr [godmodeHealthHookHits]
   mov eax,[rbx+1A4h]     ; move health cap into eax which then later goes into current health
+  test eax,eax            ; the game's next branch reads the sign flag
   ;  sub eax,[rdx]        ; remove this or else it'll interfere with infinite health/make it wonky
   mov ecx,[rbx+1A4h]   ; originalCode from 14 bytes long jump
 
@@ -78,4 +83,24 @@ originalcodeA:
     jmp [JumpBack0]
 
 Godmode_OHK ENDP
+
+; The stat updater has a distinct path for reducing maximum HP. The original
+; infinite-health hook at +1D5A27 never sees that path.
+Godmode_MaxHealth PROC
+  cmp qword ptr [rbx+180h],257
+  jne originalMaxHealth
+  cmp byte ptr [godmode_Flag],0
+  je originalMaxHealth
+  inc dword ptr [godmodeMaxHealthHookHits]
+  mov eax,[rbx+1A4h]
+  test eax,eax
+  mov ecx,[rbx+1A8h]
+  jmp [JumpBackMaxHealth]
+
+originalMaxHealth:
+  mov eax,[rbx+1A4h]
+  sub eax,[rdx]
+  mov ecx,[rbx+1A8h]
+  jmp [JumpBackMaxHealth]
+Godmode_MaxHealth ENDP
 END

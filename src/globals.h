@@ -7,6 +7,9 @@ extern "C"
 
     // Godmode & One Hit Kill
     extern uintptr_t JumpBack0;
+    extern uintptr_t JumpBackMaxHealth;
+    extern uint32_t godmodeHealthHookHits;
+    extern uint32_t godmodeMaxHealthHookHits;
     extern bool godmode_Flag;
     extern bool ohk_Flag;
     //extern uintptr_t player_base;
@@ -130,6 +133,7 @@ extern "C"
 
     // Declare the ASM functions
     void Godmode_OHK();
+    void Godmode_MaxHealth();
     void MaxTech();
     void InfArmiger();
     void Money();
