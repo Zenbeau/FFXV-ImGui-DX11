@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <Windows.h>
 
 extern "C"
 {
@@ -131,6 +132,11 @@ extern "C"
 
     void Shutdown(); // declare function prototype here because Shutdown function is located under Endscene one
 
+    // Entity spawner callback called by the TimeOfDay assembly hook.
+    void ProcessMonsterSpawnOnGameThread();
+    // Actor tab implemented in EntitySpawner.cpp.
+    void RenderEntitySpawnerTab(float scale, HINSTANCE dll_handle);
+
     // Declare the ASM functions
     void Godmode_OHK();
     void Godmode_MaxHealth();
@@ -159,9 +165,16 @@ extern "C"
     //void AntiDebug_Patch();
 }
 
+    // Dear ImGui leaves this Win32 handler declaration to the application.
+extern LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
-
-
-
-
-
+// Trainer input capture implemented in InputCapture.cpp.
+extern bool show;
+bool CreateInputHooks(HINSTANCE instance);
+void ReleaseTrainerXInputModule();
+void InstallTrainerInputWndProc(HWND window);
+void RestoreTrainerInputWndProc(HWND window);
+void HandleTrainerMenuHotkey();
+void ConfigureTrainerInputNavigation(HWND window);
+void UpdateTrainerMouseCoordinates(unsigned int width, unsigned int height);
+void FinishTrainerInputFrame(HWND window);

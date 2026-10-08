@@ -179,6 +179,8 @@
     </ClCompile>
     <ClCompile Include="ext\ImGui\imgui_widgets.cpp" />
     <ClCompile Include="src\Main.cpp" />
+    <ClCompile Include="src\EntitySpawner.cpp" />
+    <ClCompile Include="src\InputCapture.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\TrainerLog.h" />
@@ -186,6 +188,7 @@
     <ClInclude Include="resource.h" />
     <ClInclude Include="src\appearance.h" />
     <ClInclude Include="src\globals.h" />
+    <ClInclude Include="src\entity_catalog.h" />
     <ClInclude Include="ext\ImGui\imconfig.h" />
     <ClInclude Include="ext\ImGui\imgui.h" />
     <ClInclude Include="ext\ImGui\imgui_impl_dx11.h" />
@@ -197,32 +200,32 @@
     <ClInclude Include="ext\MinHook\MinHook.h" />
   </ItemGroup>
   <ItemGroup>
-    <MASM Include="src\CarSpeed.asm" />
-    <MASM Include="src\Chocobo.asm" />
-    <MASM Include="src\EasyFishing.asm" />
-    <MASM Include="src\EXP_Multiplier.asm" />
-    <MASM Include="src\Inf_Armiger.asm" />
-    <MASM Include="src\Inf_FishingLineDurability.asm" />
-    <MASM Include="src\Inf_Jumps.asm" />
-    <MASM Include="src\PlayerCoordinates.asm" />
-    <MASM Include="src\Godmode_OHK.asm">
+    <MASM Include="src\asm\CarSpeed.asm" />
+    <MASM Include="src\asm\Chocobo.asm" />
+    <MASM Include="src\asm\EasyFishing.asm" />
+    <MASM Include="src\asm\EXP_Multiplier.asm" />
+    <MASM Include="src\asm\Inf_Armiger.asm" />
+    <MASM Include="src\asm\Inf_FishingLineDurability.asm" />
+    <MASM Include="src\asm\Inf_Jumps.asm" />
+    <MASM Include="src\asm\PlayerCoordinates.asm" />
+    <MASM Include="src\asm\Godmode_OHK.asm">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">false</ExcludedFromBuild>
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </MASM>
-    <MASM Include="src\Inf_Elements.asm" />
-    <MASM Include="src\Inf_Fuel.asm" />
-    <MASM Include="src\Inf_Magic_Use.asm" />
-    <MASM Include="src\Items.asm" />
-    <MASM Include="src\MaxTechBar.asm" />
-    <MASM Include="src\Money.asm" />
-    <MASM Include="src\No_Magic_Cooldown.asm" />
-    <MASM Include="src\PlayerPhysics.asm" />
-    <MASM Include="src\Stealth.asm" />
-    <MASM Include="src\Summons1.asm" />
-    <MASM Include="src\Summons2.asm" />
-    <MASM Include="src\Summons3.asm" />
-    <MASM Include="src\timeOfDay.asm" />
-    <MASM Include="src\ViewAngles.asm" />
+    <MASM Include="src\asm\Inf_Elements.asm" />
+    <MASM Include="src\asm\Inf_Fuel.asm" />
+    <MASM Include="src\asm\Inf_Magic_Use.asm" />
+    <MASM Include="src\asm\Items.asm" />
+    <MASM Include="src\asm\MaxTechBar.asm" />
+    <MASM Include="src\asm\Money.asm" />
+    <MASM Include="src\asm\No_Magic_Cooldown.asm" />
+    <MASM Include="src\asm\PlayerPhysics.asm" />
+    <MASM Include="src\asm\Stealth.asm" />
+    <MASM Include="src\asm\Summons1.asm" />
+    <MASM Include="src\asm\Summons2.asm" />
+    <MASM Include="src\asm\Summons3.asm" />
+    <MASM Include="src\asm\timeOfDay.asm" />
+    <MASM Include="src\asm\ViewAngles.asm" />
   </ItemGroup>
   <ItemGroup>
     <Media Include="ext\assets\cheat_off.wav" />
@@ -231,8 +234,16 @@
   <ItemGroup>
     <ResourceCompile Include="FFXV-ImGui-DX11.rc" />
   </ItemGroup>
+  <PropertyGroup>
+    <OutDir>$(ProjectDir)build\</OutDir>
+    <IntDir>$(ProjectDir)build\intermediates\</IntDir>
+  </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
     <Import Project="$(VCTargetsPath)\BuildCustomizations\masm.targets" />
   </ImportGroup>
+  <!-- Keep the DLL and refresh a same-name ASI after every successful build. -->
+  <Target Name="CopyTrainerAsi" AfterTargets="Build" Condition="'$(ConfigurationType)' == 'DynamicLibrary' and '$(TargetExt)' == '.dll'">
+    <Copy SourceFiles="$(TargetPath)" DestinationFiles="$(TargetDir)$(TargetName).asi" SkipUnchangedFiles="true" />
+  </Target>
 </Project>
