@@ -74,6 +74,9 @@
     <ClInclude Include="src\globals.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="src\EntitySpawner.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="src\entity_catalog.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -188,5 +191,8 @@
     <ResourceCompile Include="FFXV-ImGui-DX11.rc">
       <Filter>Resource Files</Filter>
     </ResourceCompile>
+  </ItemGroup>
+<ItemGroup>
+    <ClInclude Include="src\TrainerMenuInput.h"><Filter>Header Files</Filter></ClInclude>
   </ItemGroup>
 </Project>

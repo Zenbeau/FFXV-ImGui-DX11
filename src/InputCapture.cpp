@@ -1,3 +1,4 @@
+#include "TrainerMenuInput.h"
 #include "globals.h"
 #include "TrainerLog.h"
 #include "../ext/MinHook/MinHook.h"
@@ -10,12 +11,54 @@
 #include <Xinput.h>
 #include <intrin.h>
 #include <cfloat>
+#include <atomic>
+#include <vector>
 
 #pragma comment(lib, "dinput8.lib")
 #pragma comment(lib, "dxguid.lib")
 
 bool show = false;
 static bool insertLast = false;
+
+static std::atomic<bool> inputCaptureStopping{ false };
+static SRWLOCK suspendedDevicesLock = SRWLOCK_INIT;
+static std::vector<IDirectInputDevice8W*> suspendedDevices;
+
+static bool CapturingTrainerInput()
+{
+    return !inputCaptureStopping.load(std::memory_order_acquire) && show;
+}
+
+static void SuspendTrainerInputDevice(IDirectInputDevice8W* device)
+{
+    AcquireSRWLockExclusive(&suspendedDevicesLock);
+    // A close/unload can race a poll that already decided to block input.
+    if (CapturingTrainerInput())
+    {
+        bool known = false;
+        for (auto* saved : suspendedDevices) known |= saved == device;
+        if (!known)
+        {
+            device->AddRef();
+            suspendedDevices.push_back(device);
+        }
+        device->Unacquire();
+    }
+    ReleaseSRWLockExclusive(&suspendedDevicesLock);
+}
+
+static void ResumeTrainerInputDevices()
+{
+    AcquireSRWLockExclusive(&suspendedDevicesLock);
+    for (auto* device : suspendedDevices)
+    {
+        device->Acquire();
+        device->Release();
+    }
+    suspendedDevices.clear();
+    ReleaseSRWLockExclusive(&suspendedDevicesLock);
+}
+
 
 static RECT previousCursorClip{};
 static bool previousCursorClipValid = false;
@@ -60,7 +103,7 @@ static bool IsMainExecutableCaller(const void* returnAddress)
 DWORD WINAPI detourXInputGetState(DWORD userIndex, XINPUT_STATE* state)
 {
 	const DWORD result = originalXInputGetState(userIndex, state);
-	if (show && result == ERROR_SUCCESS && state && IsMainExecutableCaller(_ReturnAddress()))
+	if (CapturingTrainerInput() && result == ERROR_SUCCESS && state && IsMainExecutableCaller(_ReturnAddress()))
 		ZeroMemory(state, sizeof(*state));
 	return result;
 }
@@ -92,12 +135,12 @@ void ReleaseTrainerXInputModule()
 // re-clipping the cursor while the ImGui menu is open.
 BOOL WINAPI detourSetCursorPos(int x, int y)
 {
-	return show ? TRUE : originalSetCursorPos(x, y);
+	return CapturingTrainerInput() ? TRUE : originalSetCursorPos(x, y);
 }
 
 BOOL WINAPI detourClipCursor(const RECT* clipRect)
 {
-	return show ? TRUE : originalClipCursor(clipRect);
+	return CapturingTrainerInput() ? TRUE : originalClipCursor(clipRect);
 }
 
 // KEYBOARD INPUT CAPTURE (DirectInput): while the ImGui menu is open, stop
@@ -105,15 +148,15 @@ BOOL WINAPI detourClipCursor(const RECT* clipRect)
 // ImGui still receives keyboard messages through WndProc below.
 HRESULT STDMETHODCALLTYPE detourDirectInputAcquire(IDirectInputDevice8W* device)
 {
-	return show ? DI_OK : originalDirectInputAcquire(device);
+	return CapturingTrainerInput() ? DI_OK : originalDirectInputAcquire(device);
 }
 
 HRESULT STDMETHODCALLTYPE detourDirectInputGetDeviceState(IDirectInputDevice8W* device, DWORD dataSize, LPVOID data)
 {
-	if (!show)
+	if (!CapturingTrainerInput())
 		return originalDirectInputGetDeviceState(device, dataSize, data);
 
-	device->Unacquire();
+	SuspendTrainerInputDevice(device);
 	if (data && dataSize)
 		ZeroMemory(data, dataSize);
 	return DI_OK;
@@ -121,10 +164,10 @@ HRESULT STDMETHODCALLTYPE detourDirectInputGetDeviceState(IDirectInputDevice8W* 
 
 HRESULT STDMETHODCALLTYPE detourDirectInputGetDeviceData(IDirectInputDevice8W* device, DWORD objectDataSize, LPDIDEVICEOBJECTDATA objectData, LPDWORD objectCount, DWORD flags)
 {
-	if (!show)
+	if (!CapturingTrainerInput())
 		return originalDirectInputGetDeviceData(device, objectDataSize, objectData, objectCount, flags);
 
-	device->Unacquire();
+	SuspendTrainerInputDevice(device);
 	if (objectCount)
 		*objectCount = 0;
 	return DI_OK;
@@ -135,15 +178,15 @@ HRESULT STDMETHODCALLTYPE detourDirectInputGetDeviceData(IDirectInputDevice8W* d
 // ImGui still receives mouse messages through WndProc below.
 HRESULT STDMETHODCALLTYPE detourMouseAcquire(IDirectInputDevice8W* device)
 {
-	return show ? DI_OK : originalMouseAcquire(device);
+	return CapturingTrainerInput() ? DI_OK : originalMouseAcquire(device);
 }
 
 HRESULT STDMETHODCALLTYPE detourMouseGetDeviceState(IDirectInputDevice8W* device, DWORD dataSize, LPVOID data)
 {
-	if (!show)
+	if (!CapturingTrainerInput())
 		return originalMouseGetDeviceState(device, dataSize, data);
 
-	device->Unacquire();
+	SuspendTrainerInputDevice(device);
 	if (data && dataSize)
 		ZeroMemory(data, dataSize);
 	return DI_OK;
@@ -151,10 +194,10 @@ HRESULT STDMETHODCALLTYPE detourMouseGetDeviceState(IDirectInputDevice8W* device
 
 HRESULT STDMETHODCALLTYPE detourMouseGetDeviceData(IDirectInputDevice8W* device, DWORD objectDataSize, LPDIDEVICEOBJECTDATA objectData, LPDWORD objectCount, DWORD flags)
 {
-	if (!show)
+	if (!CapturingTrainerInput())
 		return originalMouseGetDeviceData(device, objectDataSize, objectData, objectCount, flags);
 
-	device->Unacquire();
+	SuspendTrainerInputDevice(device);
 	if (objectCount)
 		*objectCount = 0;
 	return DI_OK;
@@ -217,8 +260,10 @@ bool CreateInputHooks(HINSTANCE instance)
 
 static void ToggleTrainerMenu()
 {
+    if (inputCaptureStopping.load(std::memory_order_acquire) || !TrainerMenuInput::Ready()) return;
     show = !show;
     TrainerLog::Menu(show);
+    if (!show) ResumeTrainerInputDevices();
     if (show)
     {
         previousCursorClipValid = GetClipCursor(&previousCursorClip) != FALSE;
@@ -233,18 +278,19 @@ static void ToggleTrainerMenu()
     }
 }
 
+void StopTrainerInputCapture()
+{
+    inputCaptureStopping.store(true, std::memory_order_release);
+    show = false;
+    if (previousCursorClipValid && originalClipCursor)
+        originalClipCursor(&previousCursorClip);
+    previousCursorClipValid = false;
+    ResumeTrainerInputDevices();
+}
+
 void HandleTrainerMenuHotkey()
 {
-    if (GetAsyncKeyState(VK_INSERT) & 0x8000)
-    {
-        if (!insertLast)
-        {
-            ToggleTrainerMenu();
-            insertLast = true;
-        }
-    }
-    else
-        insertLast = false;
+    if (TrainerMenuInput::Pressed()) ToggleTrainerMenu();
 }
 
 // ImGui event handling | message handling | allows interaction with the window's message loop
@@ -260,6 +306,8 @@ LRESULT __stdcall WndProc(const HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 		}
 	}*/
 
+    if (inputCaptureStopping.load(std::memory_order_acquire) || !TrainerMenuInput::Ready())
+        return oWndProc ? CallWindowProc(oWndProc, hWnd, uMsg, wParam, lParam) : DefWindowProc(hWnd, uMsg, wParam, lParam);
 	ImGui_ImplWin32_WndProcHandler(hWnd, uMsg, wParam, lParam);
 
 	// KEYBOARD + MOUSE MESSAGE CAPTURE (Win32): ImGui processes these messages
@@ -277,6 +325,7 @@ LRESULT __stdcall WndProc(const HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 
 void InstallTrainerInputWndProc(HWND window)
 {
+    oWndProc = reinterpret_cast<WNDPROC>(GetWindowLongPtr(window, GWLP_WNDPROC));
     oWndProc = reinterpret_cast<WNDPROC>(TRAINER_LOG_WIN32("SetWindowLongPtr", SetWindowLongPtr(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(WndProc))));
 }
 
@@ -317,17 +366,33 @@ static bool ShouldToggleTrainerMenu(HWND window)
     return false;
 }
 
+// Button/key/text transitions retain ordering; pure motion and held-stick
+// analog updates can be consumed together instead of delaying the cursor.
+static bool NeedsOrderedInputEvents(const ImVector<ImGuiInputEvent>& events)
+{
+    for (const ImGuiInputEvent& event : events)
+    {
+        if (event.Type == ImGuiInputEventType_MousePos) continue;
+        if (event.Type == ImGuiInputEventType_Key &&
+            event.Key.Key >= ImGuiKey_GamepadLStickLeft &&
+            event.Key.Key <= ImGuiKey_GamepadRStickDown &&
+            event.Key.Down == ImGui::GetKeyData(event.Key.Key)->Down) continue;
+        return true;
+    }
+    return false;
+}
+
 void UpdateTrainerMouseCoordinates(unsigned int width, unsigned int height)
 {
     ImGuiIO& renderIO = ImGui::GetIO();
     const ImVec2 windowDisplaySize = renderIO.DisplaySize;
+    static unsigned int lastScaledMouseEvent = 0;
     renderIO.DisplaySize = ImVec2(static_cast<float>(width), static_cast<float>(height));
     renderIO.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
     if (windowDisplaySize.x > 0.0f && windowDisplaySize.y > 0.0f)
     {
         const float scaleX = renderIO.DisplaySize.x / windowDisplaySize.x;
         const float scaleY = renderIO.DisplaySize.y / windowDisplaySize.y;
-        static unsigned int lastScaledMouseEvent = 0;
         for (ImGuiInputEvent& event : ImGui::GetCurrentContext()->InputEventsQueue)
         {
             if (event.Type == ImGuiInputEventType_MousePos && event.EventId > lastScaledMouseEvent)
@@ -341,6 +406,27 @@ void UpdateTrainerMouseCoordinates(unsigned int width, unsigned int height)
             }
         }
     }
+    renderIO.ConfigInputTrickleEventQueue = true;
+    if (show && GetForegroundWindow() == window && !renderIO.WantSetMousePos)
+    {
+        POINT cursor{};
+        RECT client{};
+        if (GetCursorPos(&cursor) && ScreenToClient(window, &cursor) &&
+            GetClientRect(window, &client) && client.right > 0 && client.bottom > 0)
+        {
+            // Sample physical motion every Present, even if the game's message
+            // pump has not delivered the newest WM_MOUSEMOVE yet.
+            ImGuiContext& context = *ImGui::GetCurrentContext();
+            const unsigned int sampleEventId = context.InputEventsNextEventId;
+            renderIO.AddMousePosEvent(cursor.x * (static_cast<float>(width) / client.right),
+                cursor.y * (static_cast<float>(height) / client.bottom));
+            if (context.InputEventsNextEventId != sampleEventId)
+                lastScaledMouseEvent = sampleEventId; // Already in backbuffer coordinates.
+        }
+        renderIO.ConfigInputTrickleEventQueue =
+            NeedsOrderedInputEvents(ImGui::GetCurrentContext()->InputEventsQueue);
+    }
+
 }
 
 void FinishTrainerInputFrame(HWND window)

@@ -1,7 +1,7 @@
 #pragma once
 #include <cstdint>
 // Generated from the installed FFXV character archives. See tools/EntityCatalog.
-struct CatalogEntity { const char* name; const char* path; const char* id; uint32_t fixId; uint8_t category; bool special; bool combat; };
+struct CatalogEntity { const char* name; const char* path; const char* id; uint32_t fixId; uint8_t category; bool special; bool combat; uint32_t parameterOverrideId{}; };
 static constexpr const char* kEntityCategories[] = { "Monsters", "Daemons", "Soldiers", "Bosses", "Other enemies", "Wildlife", "People", "Story characters", "Objects", "Equipment" };
 static constexpr CatalogEntity kEntityCatalog[] = {
     { "Bo05 000", "character/bo/bo05/entry/bo05_000.ebex", "bo05_000_bahamut", 0x01055FB7, 3, false, true },
@@ -431,6 +431,8 @@ static constexpr CatalogEntity kEntityCatalog[] = {
     { "Basilisk B", "character/me/me05/entry/vmp_me05_020_basilisk_b.ebex", "me05_010_cockatrice", 0x01025F64, 0, true, true },
     { "Basilisk Bu1", "character/me/me05/entry/vmh_me05_020_basilisk_bu1.ebex", "me05_010_cockatrice", 0x01025F64, 0, true, true },
     { "Behemoth", "character/me/me07/entry/me07_000_behemoth.ebex", "me07_000_behemoth", 0x0100EA1A, 0, false, true },
+    // Ecology character 0x0103319D selects the Rogue Behemoth parameter row.
+    { "Rogue Behemoth", "character/me/me07/entry/me07_000_behemoth.ebex", "me07_000_behemoth", 0x0100EA1A, 0, false, true, 0x01042C34 },
     { "Behemoth Albino U1", "character/me/me07/entry/vmh_me07_000_behemoth_albino_u1.ebex", "me07_000_behemoth", 0x0100EA1A, 0, true, true },
     { "Behemoth C1", "character/me/me07/entry/vmp_me07_000_behemoth_c1.ebex", "me07_000_behemoth", 0x0100EA1A, 0, true, true },
     { "Behemoth C2", "character/me/me07/entry/vmp_me07_000_behemoth_c2.ebex", "me07_000_behemoth", 0x0100EA1A, 0, true, true },
@@ -513,6 +515,9 @@ static constexpr CatalogEntity kEntityCatalog[] = {
     { "Jabotender C2", "character/me/me15/entry/vmp_me15_001_jabotender_c2.ebex", "me15_000_sabotender", 0x01025453, 0, true, true },
     { "Jormungand", "character/me/me10/entry/me10_100_jormungand.ebex", "me10_000_midgardsormr", 0x01016BF2, 0, false, true },
     { "Karlabos", "character/me/me11/entry/me11_000_karlabos.ebex", "me11_000_karlabos", 0x0101E76B, 0, false, true },
+    // Ecology character 0x0103319E selects parameter row 0x01042C38, whose
+    // name message is Rogue Karlabos (0x0B0140EF). This is not name-row key 0x0104EB75.
+    { "Rogue Karlabos", "character/me/me11/entry/me11_000_karlabos.ebex", "me11_000_karlabos", 0x0101E76B, 0, false, true, 0x01042C38 },
     { "Karlabos C1", "character/me/me11/entry/vmp_me11_000_karlabos_c1.ebex", "me11_000_karlabos", 0x0101E76B, 0, true, true },
     { "Karlabos C2", "character/me/me11/entry/vmp_me11_000_karlabos_c2.ebex", "me11_000_karlabos", 0x0101E76B, 0, true, true },
     { "Kerberos", "character/me/me07/entry/me07_030_kerberos.ebex", "me07_030_kerberos", 0x010614D0, 0, false, true },

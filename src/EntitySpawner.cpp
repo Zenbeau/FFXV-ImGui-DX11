@@ -1,5 +1,7 @@
 #include <Windows.h>
 #include "globals.h"
+#include "EntitySpawner.h"
+#include "TrainerLayout.h"
 #include "entity_catalog.h"
 #include "../ext/ImGui/imgui.h"
 
@@ -49,6 +51,7 @@ struct MonsterSpawnRequest
 	uintptr_t ownerActor{};
 	uint32_t contextId{};
 	uint32_t characterEntryFixId{ 0x0100B351 };
+	uint32_t parameterOverrideId{};
 	uint32_t actorType{};
 	std::string displayName{};
 	ULONGLONG startedAt{};
@@ -418,7 +421,7 @@ static std::string MakeCharacterEntryPath(const char* monsterId)
 }
 
 static bool QueueMonsterSpawn(const char* monsterId, uint32_t characterEntryFixId,
-	const char* displayName)
+	const char* displayName, uint32_t parameterOverrideId)
 {
 	const MonsterSpawnState state = monsterSpawn.state.load(std::memory_order_acquire);
 	if (state == MonsterSpawnState::QueuedForGameThread || state == MonsterSpawnState::LoadingResource ||
@@ -436,6 +439,7 @@ static bool QueueMonsterSpawn(const char* monsterId, uint32_t characterEntryFixI
 	monsterSpawn.contextId = 0;
 	monsterSpawn.actorFlags = 0;
 	monsterSpawn.characterEntryFixId = characterEntryFixId;
+	monsterSpawn.parameterOverrideId = parameterOverrideId;
 	monsterSpawn.displayName = displayName ? displayName : "Custom entity";
 	monsterSpawn.actorType = 0;
 	monsterSpawn.error.clear();
@@ -609,7 +613,10 @@ static void QueueLoadedMonster(void* characterEntry)
 		uint32_t, const double*, const float*, const float*, uint32_t, uint32_t, void*);
 	void* request = reinterpret_cast<ConstructCharacterRequestFn>(moduleBase + 0x61B54D0)(
 		storage, characterEntry, actorType, contextId, position, ownerRotation,
-		&spawnScale, 0, 0, sourceReference);
+		&spawnScale, monsterSpawn.parameterOverrideId, 0, sourceReference);
+	// Arg8 initializes request+0x60. The native ecology spawner fills this
+	// same field from its character record+0x148. Use the parameter-row ID,
+	// which resolves the Rogue name and stats, rather than a name-table key.
 	// Native helper +5C55160 clears these two optional request flags.
 	*reinterpret_cast<uint16_t*>(reinterpret_cast<uintptr_t>(request) + 0x6D) = 0;
 	using SubmitActorRequestFn = uint32_t* (__fastcall*)(uintptr_t, uint32_t*, void*, uintptr_t);
@@ -766,7 +773,7 @@ void RenderEntitySpawnerTab(float scale, HINSTANCE dll_handle)
 		"Objects", "Equipment"
 	};
 	ImGui::SetNextItemWidth(220.0f * scale);
-	ImGui::Combo("Category", &category, categoryChoices, IM_ARRAYSIZE(categoryChoices));
+	TrainerLayout::RememberedCombo("Category", &category, categoryChoices, IM_ARRAYSIZE(categoryChoices));
 	ImGui::SameLine();
 	ImGui::Checkbox("Show story and DLC variants", &includeVariants);
 	entityFilter.Draw("Search names or IDs", 340.0f * scale);
@@ -813,7 +820,7 @@ void RenderEntitySpawnerTab(float scale, HINSTANCE dll_handle)
 		ImGui::BeginDisabled();
 	if (ImGui::Button("Spawn selected entity"))
 	{
-		if (QueueMonsterSpawn(selected.path, selected.fixId, selected.name))
+		if (QueueMonsterSpawn(selected.path, selected.fixId, selected.name, selected.parameterOverrideId))
 			PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
 	}
 	if (busy)

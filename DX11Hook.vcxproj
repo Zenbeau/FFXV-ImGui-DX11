@@ -83,14 +83,14 @@
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <LinkIncremental>true</LinkIncremental>
     <LibraryPath>$(SolutionDir)MinHook;$(LibraryPath)</LibraryPath>
-    <OutDir>$(SolutionDir)build\</OutDir>
-    <IntDir>$(SolutionDir)build\intermediates\</IntDir>
+    <OutDir>$(ProjectDir)build\</OutDir>
+    <IntDir>$(ProjectDir)build\intermediates\</IntDir>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <LinkIncremental>false</LinkIncremental>
     <LibraryPath>$(SolutionDir)MinHook;$(LibraryPath)</LibraryPath>
-    <OutDir>$(SolutionDir)build\</OutDir>
-    <IntDir>$(SolutionDir)build\intermediates\</IntDir>
+    <OutDir>$(ProjectDir)build\</OutDir>
+    <IntDir>$(ProjectDir)build\intermediates\</IntDir>
   </PropertyGroup>
   <PropertyGroup Label="Vcpkg">
     <VcpkgEnabled>false</VcpkgEnabled>
@@ -188,6 +188,7 @@
     <ClInclude Include="resource.h" />
     <ClInclude Include="src\appearance.h" />
     <ClInclude Include="src\globals.h" />
+    <ClInclude Include="src\EntitySpawner.h" />
     <ClInclude Include="src\entity_catalog.h" />
     <ClInclude Include="ext\ImGui\imconfig.h" />
     <ClInclude Include="ext\ImGui\imgui.h" />
@@ -245,5 +246,13 @@
   <!-- Keep the DLL and refresh a same-name ASI after every successful build. -->
   <Target Name="CopyTrainerAsi" AfterTargets="Build" Condition="'$(ConfigurationType)' == 'DynamicLibrary' and '$(TargetExt)' == '.dll'">
     <Copy SourceFiles="$(TargetPath)" DestinationFiles="$(TargetDir)$(TargetName).asi" SkipUnchangedFiles="true" />
+    <Exec Command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(ProjectDir)..\Publish-ImGui.ps1&quot; -TargetPath &quot;$(TargetPath)&quot; -PublicRelativePath &quot;FFXV-ImGui-DX11&quot;" />
   </Target>
+<ItemGroup>
+    <ClInclude Include="src\TrainerMenuInput.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src\TrainerRenderGate.h" />
+    <ClInclude Include="src\TrainerLayout.h" />
+  </ItemGroup>
 </Project>

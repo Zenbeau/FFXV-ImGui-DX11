@@ -5,9 +5,12 @@ ALIGN 16
 
 EXTERN JumpBack20 : QWORD
 EXTERN jumps_Flag : BYTE
+EXTERN movementInputAllowed : BYTE
 
 InfiniteJumps PROC
 newmemV:
+  cmp byte ptr [movementInputAllowed],0
+  je originalcodeV
   cmp byte ptr [jumps_Flag],0
   je originalcodeV
   cmp dword ptr [rdi+3C4h],256

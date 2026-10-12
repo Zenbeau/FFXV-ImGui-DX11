@@ -1,3 +1,6 @@
+#include "TrainerRenderGate.h"
+#define TRAINER_MENU_INPUT_IMPLEMENTATION
+#include "TrainerMenuInput.h"
 #define WIN32_LEAN_AND_MEAN
 #include "TrainerLog.h"
 #include "../ext/MinHook/MinHook.h"
@@ -24,16 +27,27 @@
 #pragma comment(lib, "Winmm.lib")  // for playing sounds
 
 #include "globals.h"
+#include "EntitySpawner.h"
 
 #include <fstream>   // for std::ifstream
 #include <string>    // for std::string, std::getline
 #include <algorithm> // for std::clamp
 #include <cstring>   // memset, memcpy
 #include "../ext/assets/Font.h"
+#include "TrainerLayout.h"
 #include "appearance.h"
 // Globals
 HINSTANCE dll_handle;
 bool Detach_ImGui = false;
+bool disableAllHotkeys = false;
+extern "C" {
+    volatile BYTE movementInputAllowed = 0;
+    uintptr_t speed1OverrideBase = 0;
+    float speed1OriginalValue = 1.0f;
+    float speed1AppliedValue = 1.0f;
+}
+static bool hotkeyBlockChordLast = false;
+static bool deactivateChordLast = false;
 
 // boolean checks to avoid 0x8000 hotkeys from spamming
 bool num0Last = false, num1Last = false, num2Last = false, num3Last = false, num4Last = false;
@@ -41,6 +55,12 @@ bool num5Last = false, num6Last = false, num7Last = false, num8Last = false, num
 bool altNum0Last = false, altNum1Last = false, altNum2Last = false, altNum3Last = false, altNum4Last = false;
 bool altNum5Last = false, altNum6Last = false, altNum7Last = false, altNum8Last = false, altNum9Last = false;
 bool f2Last = false, f3Last = false;
+
+// Hotkey blocking locks activation/settings shortcuts; active cheat controls keep working.
+static bool CheatKeyDown(int key) {
+    return !disableAllHotkeys && GetForegroundWindow() == window &&
+        (GetAsyncKeyState(key) & 0x8000) != 0;
+}
 
 // Gets "ffxv_s.exe" base module address
 HMODULE hModule = GetModuleHandle(NULL);
@@ -201,6 +221,9 @@ float fuel{ 100.0f };
 //uintptr_t JumpBack2{};
 
 
+struct SavedTrainerPatch { void* address; std::vector<BYTE> bytes; };
+static std::vector<SavedTrainerPatch> savedTrainerPatches;
+
 // Function for access rights to a specific memory with specific length ... setting bytes / hook/inject
 bool Far_Hook(void* hookAddress, void* functionA, size_t len)
 {
@@ -211,7 +234,12 @@ bool Far_Hook(void* hookAddress, void* functionA, size_t len)
 	}
 
 	DWORD protection;
-	TRAINER_LOG_WIN32("VirtualProtect", VirtualProtect(hookAddress, len, PAGE_EXECUTE_READWRITE, &protection));
+	if (!TRAINER_LOG_WIN32("VirtualProtect", VirtualProtect(hookAddress, len, PAGE_EXECUTE_READWRITE, &protection)))
+        return false;
+    auto saved = std::find_if(savedTrainerPatches.begin(), savedTrainerPatches.end(),
+        [hookAddress](const SavedTrainerPatch& patch) { return patch.address == hookAddress; });
+    if (saved == savedTrainerPatches.end())
+        savedTrainerPatches.push_back({ hookAddress, std::vector<BYTE>(static_cast<BYTE*>(hookAddress), static_cast<BYTE*>(hookAddress) + len) });
 
 	memset(hookAddress, 0x00, len);
 
@@ -235,8 +263,14 @@ bool Far_Hook(void* hookAddress, void* functionA, size_t len)
 // Function for restoring bytes back 
 void setmemory_back(void* AddressHere, BYTE* value, unsigned int Length)
 {
-	DWORD Protector;
-	TRAINER_LOG_WIN32("VirtualProtect", VirtualProtect(AddressHere, Length, PAGE_EXECUTE_READWRITE, &Protector));
+    const auto saved = std::find_if(savedTrainerPatches.begin(), savedTrainerPatches.end(),
+        [AddressHere](const SavedTrainerPatch& patch) { return patch.address == AddressHere; });
+    if (saved == savedTrainerPatches.end()) return; // This hook was never installed.
+    value = const_cast<BYTE*>(saved->bytes.data());
+    Length = static_cast<unsigned int>(saved->bytes.size());
+    DWORD Protector;
+    if (!TRAINER_LOG_WIN32("VirtualProtect", VirtualProtect(AddressHere, Length, PAGE_EXECUTE_READWRITE, &Protector)))
+        return;
 
 	memcpy(AddressHere, value, Length); // No need to cast value to BYTE*
 
@@ -351,8 +385,56 @@ void deactivate_All()
 	fuel_Flag = false;
 }
 
+// Ghidra: ActorManager input +0x21, FieldMode pause +0x1D4/layer +0xA4,
+// MenuSystem pause-reference count +0x1E4. No native functions are called here.
+static bool CanUseTrainerMovement()
+{
+    if (!TrainerMenuInput::Ready() || show || Detach_ImGui ||
+        !window || GetForegroundWindow() != window) return false;
+    __try {
+        const uintptr_t manager = *reinterpret_cast<uintptr_t*>(moduleBase + 0x45DAB78);
+        const uintptr_t field = *reinterpret_cast<uintptr_t*>(moduleBase + 0x45DF738);
+        const uintptr_t menus = *reinterpret_cast<uintptr_t*>(moduleBase + 0x45DCDE8);
+        if (!manager || !field || !menus ||
+            !*reinterpret_cast<BYTE*>(manager + 0x21) ||
+            *reinterpret_cast<int*>(field + 0x88) != 13 ||
+            *reinterpret_cast<int*>(menus + 0x1E4) != 0 ||
+            *reinterpret_cast<int*>(field + 0x1D4) != 0) return false;
+        const unsigned layer = *reinterpret_cast<unsigned*>(field + 0xA4);
+        if ((layer - 1u < 6u || layer == 11u) &&
+            (*reinterpret_cast<unsigned*>(field + 0xB0) & ~4u)) return false;
+        const uintptr_t actor = *reinterpret_cast<uintptr_t*>(manager + 0x4408);
+        if (!actor || !*reinterpret_cast<BYTE*>(actor + 0x1AAB)) return false;
+        const uintptr_t pad = *reinterpret_cast<uintptr_t*>(actor + 0x1AC0);
+        return pad && *reinterpret_cast<BYTE*>(pad + 0xEE8) &&
+            *reinterpret_cast<BYTE*>(pad + 0x18);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static void RestorePlayerSpeedOverride()
+{
+    const uintptr_t physics = speed1OverrideBase;
+    if (!physics) return;
+    __try {
+        // Preserve a newer native value if the game has already replaced our override.
+        float* value = reinterpret_cast<float*>(physics + 0x88);
+        if (*value == speed1AppliedValue) *value = speed1OriginalValue;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+    speed1OverrideBase = 0;
+}
+
+static void UpdateTrainerMovementGuard()
+{
+    movementInputAllowed = CanUseTrainerMovement() ? 1 : 0;
+    if (!movementInputAllowed || !movement_Flag || !speed1_Freeze)
+        RestorePlayerSpeedOverride();
+}
+
 void PlayerSpeed_Function()
 {
+    if (!CanUseTrainerMovement()) return;
 	float speed = flySpeed;
 	
 	if (GetAsyncKeyState('R') & 0x8000)  // Speed up
@@ -402,6 +484,7 @@ void PlayerSpeed_Function()
 
 void CarSpeed_Function()
 {
+    if (show || GetForegroundWindow() != window) return;
 	if (GetAsyncKeyState('R') & 0x8000)  // Speed up
 	{
 		float superSpeed{ 1.01f };
@@ -659,13 +742,6 @@ void SetupGameHooks()
 	//Far_Hook((void*)module_address2, (void*)AntiDebug_Patch, 15);
 }
 
-// to align ImGui text
-void align_text(const char* text, float width_avail, float padding = 0)
-{
-	ImVec2 size = ImGui::CalcTextSize(text);
-	ImGui::SameLine(((width_avail / 1.1f) - (size.x / 1.1f)) + padding);
-	ImGui::Text(text);
-}
 
 static void HelpMarker(const char* desc)
 {
@@ -725,21 +801,24 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 			//io.ConfigFlags = ImGuiConfigFlags_NoMouseCursorChange;
 			io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
 			io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
-			TRAINER_LOG_BOOL("ImGui_ImplWin32_Init", ImGui_ImplWin32_Init(window));
-			TRAINER_LOG_BOOL("ImGui_ImplDX11_Init", ImGui_ImplDX11_Init(p_device, p_context));
+			const bool menuPlatformReady = TRAINER_LOG_BOOL("ImGui_ImplWin32_Init", ImGui_ImplWin32_Init(window));
+			const bool menuRendererReady = TRAINER_LOG_BOOL("ImGui_ImplDX11_Init", ImGui_ImplDX11_Init(p_device, p_context));
 			init = true;
+            TrainerMenuInput::SetReady(menuPlatformReady && menuRendererReady);
 			TrainerLog::Write("ImGui renderer initialization completed; window valid=%s.", IsWindow(window) ? "yes" : "no");
 			TrainerLog::Flush();
 		}
 		else
 			return TRAINER_LOG_STATUS("Original Present", p_present(p_swap_chain, sync_interval, flags));
 	}
+    if (!TrainerMenuInput::Ready()) return p_present(p_swap_chain, sync_interval, flags);
 
 	HandleTrainerMenuHotkey();
+    UpdateTrainerMovementGuard();
 
-	if (!(GetAsyncKeyState(VK_MENU) & 0x8000))
+	if (!(CheatKeyDown(VK_MENU)))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD0) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD0)) {
 			if (!num0Last) {
 				godmode_Flag = !godmode_Flag;  // Godmode hotkey
 
@@ -755,9 +834,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		num0Last = false;
 	}
 
-	if (!(GetAsyncKeyState(VK_MENU) & 0x8000))
+	if (!(CheatKeyDown(VK_MENU)))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD1) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD1)) {
 			if (!num1Last) {
 				ohk_Flag = !ohk_Flag;  // One Hit Kill hotkey
 
@@ -804,9 +883,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		}
 	}
 
-	if (!(GetAsyncKeyState(VK_MENU) & 0x8000))
+	if (!(CheatKeyDown(VK_MENU)))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD2) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD2)) {
 			if (!num2Last) {
 				uintptr_t MP_ptr = mem::FindAddress(moduleBase + 0x045DB128, { 0x88, 0x8, 0x2F8, 0x10, 0x130, 0x50, 0x1A0 }); // current MP
 				if (MP_ptr)  // check if null ptr
@@ -837,9 +916,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		}
 	}
 
-	if (!(GetAsyncKeyState(VK_MENU) & 0x8000))
+	if (!(CheatKeyDown(VK_MENU)))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD3) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD3)) {
 			if (!num3Last) {
 				uintptr_t stamina_ptr = mem::FindAddress(moduleBase + 0x045DB128, { 0x88, 0x8, 0x2F8, 0x10, 0x130, 0x50, 0x1B0 });
 				if (stamina_ptr)  // check if null ptr
@@ -861,9 +940,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		num3Last = false;
 	}
 
-	if (!(GetAsyncKeyState(VK_MENU) & 0x8000))
+	if (!(CheatKeyDown(VK_MENU)))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD4) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD4)) {
 			if (!num4Last) {
 				tech_Flag = !tech_Flag;  // Max Tech Bar hotkey
 
@@ -879,9 +958,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		num4Last = false;
 	}
 
-	if (!(GetAsyncKeyState(VK_MENU) & 0x8000))
+	if (!(CheatKeyDown(VK_MENU)))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD5) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD5)) {
 			if (!num5Last) {
 				armiger_Flag = !armiger_Flag;  // Infinite Armiger hotkey
 
@@ -897,9 +976,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		num5Last = false;
 	}
 
-	if (!(GetAsyncKeyState(VK_MENU) & 0x8000))
+	if (!(CheatKeyDown(VK_MENU)))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD6) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD6)) {
 			if (!num6Last) {
 				money_Flag = !money_Flag;  // Money and other stats hotkey
 
@@ -915,9 +994,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		num6Last = false;
 	}
 
-	if (!(GetAsyncKeyState(VK_MENU) & 0x8000))
+	if (!(CheatKeyDown(VK_MENU)))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD7) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD7)) {
 			if (!num7Last) {
 				items_Flag = !items_Flag;  // Infinite Items hotkey
 
@@ -933,9 +1012,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		num7Last = false;
 	}
 
-	if (!(GetAsyncKeyState(VK_MENU) & 0x8000))
+	if (!(CheatKeyDown(VK_MENU)))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD8) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD8)) {
 			if (!num8Last) {
 				exp_Flag = !exp_Flag;  // EXP Multiplier hotkey
 
@@ -951,9 +1030,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		num8Last = false;
 	}
 
-	if (!(GetAsyncKeyState(VK_MENU) & 0x8000))
+	if (!(CheatKeyDown(VK_MENU)))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD9) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD9)) {
 			if (!num9Last) {
 				MaxExp_Flag = !MaxExp_Flag;  // Max EXP hotkey
 
@@ -969,9 +1048,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		num9Last = false;
 	}
 
-	if (GetAsyncKeyState(VK_MENU) & 0x8000)
+	if (CheatKeyDown(VK_MENU))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD0) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD0)) {
 			if (!altNum0Last) {
 				stealth_Flag = !stealth_Flag;  // Stealth (Undetected) hotkey
 
@@ -992,9 +1071,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		Infinite_Summons(summonID);
 	}
 
-	if (GetAsyncKeyState(VK_MENU) & 0x8000)
+	if (CheatKeyDown(VK_MENU))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD1) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD1)) {
 			if (!altNum1Last) {
 				summons_Flag = !summons_Flag;  // Infinite Summons hotkey
 
@@ -1010,9 +1089,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		altNum1Last = false;
 	}
 
-	if (GetAsyncKeyState(VK_MENU) & 0x8000)
+	if (CheatKeyDown(VK_MENU))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD2) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD2)) {
 			if (!altNum2Last) {
 				elements_Flag = !elements_Flag;  // Infinite Elements hotkey
 
@@ -1028,9 +1107,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		altNum2Last = false;
 	}
 
-	if (GetAsyncKeyState(VK_MENU) & 0x8000)
+	if (CheatKeyDown(VK_MENU))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD3) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD3)) {
 			if (!altNum3Last) {
 				magic_Flag= !magic_Flag;  // Infinite Magic Use hotkey
 
@@ -1046,9 +1125,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		altNum3Last = false;
 	}
 
-	if (GetAsyncKeyState(VK_MENU) & 0x8000)
+	if (CheatKeyDown(VK_MENU))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD4) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD4)) {
 			if (!altNum4Last) {
 				cooldown_Flag = !cooldown_Flag;  // No Magic Cooldown hotkey
 
@@ -1066,7 +1145,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 
 	if (time_Flag)
 	{
-		if (GetAsyncKeyState(VK_F2) & 0x8000) {
+		if (CheatKeyDown(VK_F2)) {
 			if (!f2Last) {
 				increase_Time_Of_Day();  // Increase Time hotkey
 
@@ -1077,7 +1156,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		else {
 			f2Last = false;
 		}
-		if (GetAsyncKeyState(VK_F3) & 0x8000) {
+		if (CheatKeyDown(VK_F3)) {
 			if (!f3Last) {
 				decrease_Time_Of_Day();  // Decrease Time hotkey
 
@@ -1102,9 +1181,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		}
 	}*/
 
-	if (GetAsyncKeyState(VK_MENU) & 0x8000)
+	if (CheatKeyDown(VK_MENU))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD5) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD5)) {
 			if (!altNum5Last) {
 				movement_Flag = !movement_Flag;  // Get Player Physics hotkey
 
@@ -1125,9 +1204,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		PlayerSpeed_Function();
 	}
 
-	if (GetAsyncKeyState(VK_MENU) & 0x8000)
+	if (CheatKeyDown(VK_MENU))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD6) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD6)) {
 			if (!altNum6Last) {
 				speed2_Flag= !speed2_Flag;  // Player Speed 2 Teleport hotkey
 
@@ -1143,9 +1222,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		altNum6Last = false;
 	}
 
-	if (GetAsyncKeyState(VK_MENU) & 0x8000)
+	if (CheatKeyDown(VK_MENU))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD7) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD7)) {
 			if (!altNum7Last) {
 				choc_Flag = !choc_Flag;  // Get Chocobo Stats hotkey
 
@@ -1190,9 +1269,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		CarSpeed_Function();
 	}
 
-	if (GetAsyncKeyState(VK_MENU) & 0x8000)
+	if (CheatKeyDown(VK_MENU))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD8) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD8)) {
 			if (!altNum8Last) {
 				car_Flag = !car_Flag;  // Car Speed checkbox hotkey
 
@@ -1208,9 +1287,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		altNum8Last = false;
 	}
 
-	if (GetAsyncKeyState(VK_MENU) & 0x8000)
+	if (CheatKeyDown(VK_MENU))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD9) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD9)) {
 			if (!altNum9Last) {
 				fuel_Flag = !fuel_Flag;  // Infinite Fuel hotkey
 
@@ -1226,12 +1305,21 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		altNum9Last = false;
 	}
 
-	if (GetAsyncKeyState(VK_MENU) & 0x8000 && GetAsyncKeyState(VK_HOME) & 0x8000) 
-	{
-		deactivate_All();  // Deactivate all cheats/checkboxes
-
-		PlaySoundA(MAKEINTRESOURCEA(101), dll_handle, SND_RESOURCE | SND_ASYNC);
-	}
+    const bool blockChord = GetForegroundWindow() == window &&
+        (GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
+        (GetAsyncKeyState(VK_MENU) & 0x8000) && (GetAsyncKeyState(VK_HOME) & 0x8000);
+    if (blockChord && !hotkeyBlockChordLast) {
+        disableAllHotkeys = !disableAllHotkeys;
+        PlayToggleSound(disableAllHotkeys);
+    }
+    hotkeyBlockChordLast = blockChord;
+    const bool deactivateChord = CheatKeyDown(VK_MENU) && CheatKeyDown(VK_HOME) &&
+        !(GetAsyncKeyState(VK_CONTROL) & 0x8000);
+    if (deactivateChord && !deactivateChordLast) {
+        deactivate_All();
+        PlaySoundA(MAKEINTRESOURCEA(101), dll_handle, SND_RESOURCE | SND_ASYNC);
+    }
+    deactivateChordLast = deactivateChord;
 
 	ImGuiIO& io = ImGui::GetIO();
 	fontManager.UpdateFont(io);
@@ -1258,6 +1346,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 
 	ImGui::NewFrame();
 	FinishTrainerInputFrame(window);
+    UpdateTrainerMovementGuard();
 	if (show)
 	{
 		ImGui::SetNextWindowSize(ImVec2(1000, 1000), ImGuiCond_FirstUseEver);
@@ -1277,16 +1366,17 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 			{
 				if (ImGui::BeginTabItem("Main"))
 				{
+					align_text(nullptr, TextAlignment::BeginTab);
+					align_text("Numpad 0");
 					if (ImGui::Checkbox("Infinite Health", &godmode_Flag))
 					{
 						PlayToggleSound(godmode_Flag);
 					}
-					align_text("Numpad 0", ImGui::GetContentRegionAvail().x);
 
 					uintptr_t health_ptr = mem::FindAddress(moduleBase + 0x045DB128, { 0x88, 0x8, 0x2F8, 0x10, 0x130, 0x50, 0x14C });
 					if (health_ptr) // check if null ptr
 					{
-						ImGui::Indent(42.0f);
+						align_text(nullptr, TextAlignment::BeginChildren);
 						ImGui::Text("0x%llX", (unsigned long long)(uintptr_t)health_ptr);
 						ImGui::SameLine();
 						ImGui::SetNextItemWidth(150.0f * scale);
@@ -1294,14 +1384,14 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 						{
 							PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
 						}
-						ImGui::Unindent(42.0f);
+						align_text(nullptr, TextAlignment::EndChildren);
 					}
 					
+					align_text("Numpad 1");
 					if (ImGui::Checkbox("One Hit Kill", &ohk_Flag))
 					{
 						PlayToggleSound(ohk_Flag);
 					}
-					align_text("Numpad 1", ImGui::GetContentRegionAvail().x);
 										
 					if (ImGui::Checkbox("Super Damage", &damage_Flag))
 					{
@@ -1322,7 +1412,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 						uintptr_t stats_ptr = mem::FindAddress(moduleBase + 0x045DB128, { 0x88, 0x8, 0x2F8, 0x10, 0x130, 0x50, 0x1C4 });
 						if (stats_ptr)
 						{
-							ImGui::Indent(21.0f);
+							// Tree children use the shared 2.1-tab indentation.
 							if (ImGui::Checkbox("##FreezeStrengthStat", &stats_Strength_Flag))
 							{
 								stats_Strength_Val = *(DWORD*)((uintptr_t)stats_ptr + 0x0);
@@ -1398,7 +1488,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							}
 							ImGui::SameLine();
 							HelpMarker("Check the box next to it to freeze value. If you don't freeze it, the values will revert back when exiting menu. The values you input will not display on the menu, but it will still work as long as you change the value and freeze it.");
-							ImGui::Unindent(21.0f);
+
 						}
 						ImGui::TreePop();
 					}
@@ -1406,13 +1496,13 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					uintptr_t MP_ptr = mem::FindAddress(moduleBase + 0x045DB128, { 0x88, 0x8, 0x2F8, 0x10, 0x130, 0x50, 0x1A0 });
 					if (MP_ptr) // check if null ptr
 					{
+						align_text("Numpad 2");
 						if (ImGui::Checkbox("Infinite MP", &MP_Flag))
 						{
 							MP_value = *(DWORD*)MP_ptr;
 							
 							PlayToggleSound(MP_Flag);
 						}
-						align_text("Numpad 2", ImGui::GetContentRegionAvail().x);
 
 						//if (ImGui::InputScalar("MP", ImGuiDataType_U32, (DWORD*)((uintptr_t)MP_ptr)))
 						//{
@@ -1425,13 +1515,13 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					uintptr_t stamina_ptr = mem::FindAddress(moduleBase + 0x045DB128, { 0x88, 0x8, 0x2F8, 0x10, 0x130, 0x50, 0x1B0 });
 					if (stamina_ptr) // check if null ptr
 					{
+						align_text("Numpad 3");
 						if (ImGui::Checkbox("Infinite Stamina", &stamina_Flag))
 						{
 							stamina_value = *(float*)stamina_ptr;
 							
 							PlayToggleSound(stamina_Flag);
 						}
-						align_text("Numpad 3", ImGui::GetContentRegionAvail().x);
 
 						//if (ImGui::InputFloat("Stamina", (float*)stamina_ptr))
 						//{
@@ -1441,19 +1531,19 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 						//}
 					}
 
+					align_text("Numpad 4");
 					if (ImGui::Checkbox("Max Tech Bar", &tech_Flag))
 					{
 						PlayToggleSound(tech_Flag);
 					}
-					align_text("Numpad 4", ImGui::GetContentRegionAvail().x);
 
+					align_text("Numpad 5");
 					if (ImGui::Checkbox("Infinite Armiger", &armiger_Flag))
 					{
 						PlayToggleSound(armiger_Flag);
 					}
 					ImGui::SameLine();
 					HelpMarker("Activate then attack enemy for the Armiger value to update.");
-					align_text("Numpad 5", ImGui::GetContentRegionAvail().x);
 
 					if (armiger_Base) // check if null ptr
 					{
@@ -1468,18 +1558,18 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 						HelpMarker("Change the value to 0 to get out of Armiger mode faster instead of sitting there and waiting for it cuz it's like watching paint dry fr.");
 					}
 
+					align_text("Numpad 6");
 					if (ImGui::Checkbox("Money, AP, Elements", &money_Flag))
 					{
 						PlayToggleSound(money_Flag);
 					}
 					ImGui::SameLine();
 					HelpMarker("Activate then open Menu (Press Tab) for values to show.");
-					align_text("Numpad 6", ImGui::GetContentRegionAvail().x);
 					if (money_Flag)
 					{
 						if (money_base != NULL)
 						{
-							ImGui::Indent(42.0f);
+							align_text(nullptr, TextAlignment::BeginChildren);
 							ImGui::Text("0x%llX", (unsigned long long)(uintptr_t)(money_base + 0x5650));
 							ImGui::SameLine();
 							ImGui::SetNextItemWidth(180.0f * scale);
@@ -1519,16 +1609,17 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							{
 								PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
 							}
-							ImGui::Unindent(42.0f);
+							align_text(nullptr, TextAlignment::EndChildren);
 						}
 					}
 
+					align_text("Numpad 7");
 					if (ImGui::Checkbox("Infinite Items", &items_Flag))
 					{
 						PlayToggleSound(items_Flag);
 					}
-					align_text("Numpad 7", ImGui::GetContentRegionAvail().x);
 
+					align_text("Numpad 8");
 					if (ImGui::Checkbox("EXP Multiplier", &exp_Flag))
 					{
 						PlayToggleSound(exp_Flag);
@@ -1539,60 +1630,59 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 						ImGui::SetNextItemWidth(400.0f * scale);
 						ImGui::SliderInt("##EXPMultiplier", &exp_multiplier, -50, 50);
 					}
-					align_text("Numpad 8", ImGui::GetContentRegionAvail().x);
 					
+					align_text("Numpad 9");
 					if (ImGui::Checkbox("Max EXP", &MaxExp_Flag))
 					{
 						PlayToggleSound(MaxExp_Flag);
 					}
 					ImGui::SameLine();
 					HelpMarker("Activate then defeat a foe or win a battle. You can get to Max Level (Lvl. 120) very quick with this.");
-					align_text("Numpad 9", ImGui::GetContentRegionAvail().x);
 
+					align_text("Alt+Numpad 0");
 					if (ImGui::Checkbox("Stealth (Undetected)", &stealth_Flag))
 					{
 						PlayToggleSound(stealth_Flag);
 					}
 					ImGui::SameLine();
 					HelpMarker("You will need to deactivate this if you're fighting a quest hunt boss or similar. I found that my attacks had no effect on certain quest bosses while this cheat was activated.");
-					align_text("Alt+Numpad 0", ImGui::GetContentRegionAvail().x);
 
 					static const char* items[] = { "Ramuh", "Titan", "Shiva", "Leviathan" };
 					static int curSumID_Index = 0;
+					align_text("Alt+Numpad 1");
 					if (ImGui::Checkbox("Instant Astral Summon Chance", &summons_Flag))
 					{
 						PlayToggleSound(summons_Flag);
 					}
 					ImGui::SameLine();
 					ImGui::SetNextItemWidth(270.0f * scale);
-					ImGui::Combo("##SelectAnAstral", &curSumID_Index, items, IM_ARRAYSIZE(items));
+					TrainerLayout::RememberedCombo("##SelectAnAstral", &curSumID_Index, items, IM_ARRAYSIZE(items));
 					if (summons_Flag)
 					{
 						Infinite_Summons(curSumID_Index);
 					}
 					ImGui::SameLine();
 					HelpMarker("If you have this activated and no summon is appearing, try a different Astral. Every Astral has its own summoning conditions. It can vary based on whether the surrounding area is large or small. For example, Leviathan shows near areas with water.");
-					align_text("Alt+Numpad 1", ImGui::GetContentRegionAvail().x);
 
+					align_text("Alt+Numpad 2");
 					if (ImGui::Checkbox("Infinite Elements", &elements_Flag))
 					{
 						PlayToggleSound(elements_Flag);
 					}
 					ImGui::SameLine();
 					HelpMarker("Activate then craft or procure some magic for it to take effect.");
-					align_text("Alt+Numpad 2", ImGui::GetContentRegionAvail().x);
 
+					align_text("Alt+Numpad 3");
 					if (ImGui::Checkbox("Infinite Magic Use", &magic_Flag))
 					{
 						PlayToggleSound(magic_Flag);
 					}
-					align_text("Alt+Numpad 3", ImGui::GetContentRegionAvail().x);
 
+					align_text("Alt+Numpad 4");
 					if (ImGui::Checkbox("No Magic Cooldown", &cooldown_Flag))
 					{
 						PlayToggleSound(cooldown_Flag);
 					}
-					align_text("Alt+Numpad 4", ImGui::GetContentRegionAvail().x);
 
 					if (ImGui::Checkbox("Infinite Fishing Line Durability", &fld_Flag))
 					{
@@ -1612,48 +1702,46 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					HelpMarker("F2: Fast Forward\nF3: Reverse");
 					if (time_Flag)
 					{
-						ImGui::Indent(42.0f);
-						if (ImGui::Button("+", ImVec2(130 * scale, 50 * scale)))
+						align_text(nullptr, TextAlignment::BeginChildren);
+						align_text("F2");
+						if (ImGui::Button("+", ImVec2(70 * scale, 0)))
 						{
 							increase_Time_Of_Day();
 
 							PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
 						}
 						ImGui::SameLine();
-						if (ImGui::Button("-", ImVec2(130 * scale, 50 * scale)))
+						ImGui::TextUnformatted("Fast Forward Time");
+						align_text("F3");
+						if (ImGui::Button("-", ImVec2(70 * scale, 0)))
 						{
 							decrease_Time_Of_Day();
 
 							PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
 						}
-						ImGui::Unindent(42.0f);
+						ImGui::SameLine();
+						ImGui::TextUnformatted("Reverse Time");
+						align_text(nullptr, TextAlignment::EndChildren);
 					}
 					
 					ImGui::NewLine();
-					if (ImGui::Button("Deactivate All Cheats"))
-					{
-						deactivate_All();  // Deactivate all cheats/checkboxes
-
-						PlaySoundA(MAKEINTRESOURCEA(101), dll_handle, SND_RESOURCE | SND_ASYNC);
-					}
-					ImGui::SameLine();
-					HelpMarker("If you experience crashes during loading screens, try deactivating all cheats before going through one.");
-					align_text("Alt+Home", ImGui::GetContentRegionAvail().x);
 
 					ImGui::NewLine();
 
+					align_text(nullptr, TextAlignment::EndTab);
 					ImGui::EndTabItem();
 				}
 
 				if (ImGui::BeginTabItem("Movement"))
 				{
+					align_text(nullptr, TextAlignment::BeginTab);
+					align_text("Alt+Numpad 5");
 					if (ImGui::Checkbox("Player Speed 1", &movement_Flag))
 					{
 						PlayToggleSound(movement_Flag);
 					}
 					ImGui::SameLine();
 					HelpMarker("Activate then move a little bit for Player Speed to show. Default Speed value is 1.0. If speed value is 0, you will not be able to move. This might cause you to go through walls, like after watching a cutscene. Just so you know, you can get stuck in walls :) ... lmao");
-					align_text("Alt+Numpad 5", ImGui::GetContentRegionAvail().x);
 					if (movement_Flag)
 					{
 						if (physics_Base)  // check for null ptr
@@ -1666,11 +1754,12 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 								PlayToggleSound(speed1_Freeze);
 							}
 							ImGui::SameLine();*/
-							ImGui::Indent(42.0f);
+							align_text(nullptr, TextAlignment::BeginChildren);
 							ImGui::Text("0x%llX", (unsigned long long)(uintptr_t)(physics_Base + 0x88));
 							ImGui::SameLine();
+							const float playerSpeedEditX = ImGui::GetCursorPosX();
 							ImGui::SetNextItemWidth(150.0f * scale);
-							if (ImGui::InputFloat("Player Speed", (float*)((uintptr_t)physics_Base + 0x88), 0.0f, 0.0f, "%.3f", ImGuiInputTextFlags_ReadOnly))
+							if (ImGui::InputFloat("Player Speed 1 value", (float*)((uintptr_t)physics_Base + 0x88), 0.0f, 0.0f, "%.3f", ImGuiInputTextFlags_ReadOnly))
 							{
 								/*if (*(uintptr_t*)((uintptr_t)physics_Base + 0x88) != NULL)
 								speed_Value = *(float*)((uintptr_t)physics_Base + 0x88);*/
@@ -1678,9 +1767,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 								PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
 							}
 							
-							ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 150.0f * scale);
+							ImGui::SetCursorPosX(playerSpeedEditX);
 							ImGui::SetNextItemWidth(150.0f * scale);
-							ImGui::InputFloat("Edit Player Speed", &speed_Value, 0.0f, 0.0f, "%.3f");
+							ImGui::InputFloat("Edit Player Speed 1 value", &speed_Value, 0.0f, 0.0f, "%.3f");
 							ImGui::SameLine();
 							HelpMarker("Default value 1. Enable 'Freeze Player Speed' checkbox below to finalize edits.");
 
@@ -1688,24 +1777,35 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							{
 								PlayToggleSound(speed1_Freeze);
 							}
-							ImGui::Unindent(42.0f);
+							align_text(nullptr, TextAlignment::EndChildren);
 						}
 					}
 					ImGui::NewLine();
 					
-					if (ImGui::Checkbox("Fly", &speed2_Flag))
+					align_text("Alt+Numpad 6");
+					if (ImGui::Checkbox("Player Speed 2", &speed2_Flag))
 					{
 						PlayToggleSound(speed2_Flag);
 					}
-					if (speed2_Flag)
+					ImGui::SameLine();
+					HelpMarker("Fly controls: \nForwards - Caps Lock key\nSpace bar - Upwards or in whichever direction the camera is facing\nSpeed up - R key\nSlow down - Y key\n\nActivate this then move a little for it to fetch the addresses for coordinates. Use this in conjunction with 'Fly' to float in the air. The Caps Lock hotkey works best when you are standing still meaning while not pressing the WASD keys. However, the Space bar key should work even while you're moving. The Space bar key can be used to launch yourself in the air and fly. If you find that you stopped moving or are pausing a lot even though you are pressing the hotkey to move forward, try jumping or doing a roll and then continue pressing the hotkey. If you find that this cheat has completely stopped working, you probably need to free up the game's memory or finish the quest (hunt or similar) that you're on. To free up the game's memory, you can travel to another area such as by car, let Ignis drive and fast travel to any location (initiate a loading screen by doing so).");
+                    if (speed2_Flag) {
+                        align_text(nullptr, TextAlignment::BeginChildren);
+                        ImGui::TextUnformatted("Player Speed 2 Modifier");
+                        ImGui::SameLine();
+                        ImGui::SetNextItemWidth(220.0f * scale);
+                        ImGui::SliderFloat("##PlayerSpeed2Modifier", &flySpeed, 0.05f, 1.4f, "%.2f");
+                        align_text(nullptr, TextAlignment::EndChildren);
+                    }
+
+					align_text(nullptr, TextAlignment::BeginChildren);
+					if (ImGui::Checkbox("Fly", &jumps_Flag))
 					{
-						ImGui::SameLine();
-						ImGui::SetNextItemWidth(220.0f * scale);
-						ImGui::SliderFloat("Fly speed", &flySpeed, 0.05f, 1.4f, "%.2f");
+						PlayToggleSound(jumps_Flag);
 					}
 					ImGui::SameLine();
-					HelpMarker("Fly controls: \nForwards - Caps Lock key\nSpace bar - Upwards or in whichever direction the camera is facing\nSpeed up - R key\nSlow down - Y key\n\nActivate this then move a little for it to fetch the addresses for coordinates. Use this in conjunction with 'Float in air' to fly. The Caps Lock hotkey works best when you are standing still meaning while not pressing the WASD keys. However, the Space bar key should work even while you're moving. The Space bar key can be used to launch yourself in the air and fly. If you find that you stopped moving or are pausing a lot even though you are pressing the hotkey to move forward, try jumping or doing a roll and then continue pressing the hotkey. If you find that this cheat has completely stopped working, you probably need to free up the game's memory or finish the quest (hunt or similar) that you're on. To free up the game's memory, you can travel to another area such as by car, let Ignis drive and fast travel to any location (initiate a loading screen by doing so). Also, lol don't press the hotkey during a cutscene. You might get stuck.");
-					align_text("Alt+Numpad 6", ImGui::GetContentRegionAvail().x);
+					HelpMarker("Use this in conjunction with 'Player Speed' to float in the air.");
+					align_text(nullptr, TextAlignment::EndChildren);
 
 					if (ImGui::TreeNode("Player Coordinates"))
 					{
@@ -1715,45 +1815,37 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							float* posy_ptr = reinterpret_cast<float*>((uintptr_t)pCoords + 0x18);
 							float* posz_ptr = reinterpret_cast<float*>((uintptr_t)pCoords + 0x14);
 
-							ImGui::Indent(21.0f);
+							// Tree children use the shared 2.1-tab indentation.
 							ImGui::Text("0x%llX", (unsigned long long)(uintptr_t)posx_ptr);
 							ImGui::SameLine();
 							ImGui::SetNextItemWidth(150.0f * scale);
-							ImGui::InputFloat("Player X", posx_ptr, 0.0f, 0.0f, "%.2f", ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_ReadOnly);
+							TrainerLayout::CoordinateOnEnter("Player X", posx_ptr);
 
 							ImGui::Text("0x%llX", (unsigned long long)(uintptr_t)posy_ptr);
 							ImGui::SameLine();
 							ImGui::SetNextItemWidth(150.0f * scale);
-							ImGui::InputFloat("Player Y", posy_ptr, 0.0f, 0.0f, "%.2f", ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_ReadOnly);
+							TrainerLayout::CoordinateOnEnter("Player Y", posy_ptr);
 
 							ImGui::Text("0x%llX", (unsigned long long)(uintptr_t)posz_ptr);
 							ImGui::SameLine();
 							ImGui::SetNextItemWidth(150.0f * scale);
-							ImGui::InputFloat("Player Z", posz_ptr, 0.0f, 0.0f, "%.2f", ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_ReadOnly);
-							ImGui::Unindent(21.0f);
+							TrainerLayout::CoordinateOnEnter("Player Z", posz_ptr);
+
 						}
 						ImGui::TreePop();
 					}
 					ImGui::SameLine();
-					HelpMarker("Addresses and values will show after activating 'Fly' cheat and moving a little. Values are read-only.");
+					HelpMarker("Addresses and values will show after activating 'Player Speed' and then moving a little.");
 
-					ImGui::Indent(42.0f);
-					if (ImGui::Checkbox("Float in air", &jumps_Flag))
-					{
-						PlayToggleSound(jumps_Flag);
-					}
-					ImGui::SameLine();
-					HelpMarker("Use this in conjunction with 'Fly' cheat to float in the air.");
-					ImGui::Unindent(42.0f);
 					ImGui::NewLine();
 					
+					align_text("Alt+Numpad 7");
 					if (ImGui::Checkbox("Get Chocobo Stats", &choc_Flag))
 					{
 						PlayToggleSound(choc_Flag);
 					}
 					ImGui::SameLine();
 					HelpMarker("Mount a Chocobo first, then activate this for stats to show.");
-					align_text("Alt+Numpad 7", ImGui::GetContentRegionAvail().x);
 					if (choc_Flag)
 					{
 						if (choc_Base)
@@ -1766,9 +1858,10 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 								PlayToggleSound(choc_stamina_flag);
 							}
 							ImGui::SameLine();*/
-							ImGui::Indent(42.0f);
+							align_text(nullptr, TextAlignment::BeginChildren);
 							ImGui::Text("0x%llX", (unsigned long long)(uintptr_t)(choc_Base + 0xCC));
 							ImGui::SameLine();
+							const float chocoboStaminaEditX = ImGui::GetCursorPosX();
 							ImGui::SetNextItemWidth(150.0f * scale);
 							if (ImGui::InputFloat("Chocobo Stamina", (float*)(uintptr_t)(choc_Base + 0xCC), 0.0f, 0.0f, "%.3f", ImGuiInputTextFlags_ReadOnly))
 							{
@@ -1777,7 +1870,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 
 								PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
 							}
-							ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 150.0f * scale);
+							ImGui::SetCursorPosX(chocoboStaminaEditX);
 							ImGui::SetNextItemWidth(150.0f * scale);
 							ImGui::InputFloat("Edit Chocobo Stamina", &val_Stamina, 0.0f, 0.0f, "%.3f");
 							ImGui::SameLine();
@@ -1794,6 +1887,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							ImGui::SameLine();*/
 							ImGui::Text("0x%llX", (unsigned long long)(uintptr_t)(choc_Base + 0x2C));
 							ImGui::SameLine();
+							const float chocoboTrotEditX = ImGui::GetCursorPosX();
 							ImGui::SetNextItemWidth(150.0f * scale);
 							if (ImGui::InputFloat("Chocobo Trot Speed", (float*)((uintptr_t)choc_Base + 0x2C), 0.0f, 0.0f, "%.3f", ImGuiInputTextFlags_ReadOnly))
 							{
@@ -1802,7 +1896,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 
 								PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
 							}
-							ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 150.0f * scale);
+							ImGui::SetCursorPosX(chocoboTrotEditX);
 							ImGui::SetNextItemWidth(150.0f * scale);
 							ImGui::InputFloat("Edit Chocobo Trot Speed", &val_Trot, 0.0f, 0.0f, "%.3f");
 							ImGui::SameLine();
@@ -1819,6 +1913,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							ImGui::SameLine();*/
 							ImGui::Text("0x%llX", (unsigned long long)(uintptr_t)(choc_Base + 0x30));
 							ImGui::SameLine();
+							const float chocoboSprintEditX = ImGui::GetCursorPosX();
 							ImGui::SetNextItemWidth(150.0f * scale);
 							if (ImGui::InputFloat("Chocobo Sprint Speed", (float*)((uintptr_t)choc_Base + 0x30), 0.0f, 0.0f, "%.3f", ImGuiInputTextFlags_ReadOnly))
 							{
@@ -1827,7 +1922,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 
 								PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
 							}
-							ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 150.0f * scale);
+							ImGui::SetCursorPosX(chocoboSprintEditX);
 							ImGui::SetNextItemWidth(150.0f * scale);
 							ImGui::InputFloat("Edit Chocobo Sprint Speed", &val_Sprint, 0.0f, 0.0f, "%.3f");
 							ImGui::SameLine();
@@ -1844,6 +1939,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							ImGui::SameLine();*/
 							ImGui::Text("0x%llX", (unsigned long long)(uintptr_t)(choc_Base + 0x40));
 							ImGui::SameLine();
+							const float chocoboJumpEditX = ImGui::GetCursorPosX();
 							ImGui::SetNextItemWidth(150.0f * scale);
 							if (ImGui::InputFloat("Chocobo Jump Height", (float*)((uintptr_t)choc_Base + 0x40), 0.0f, 0.0f, "%.3f", ImGuiInputTextFlags_ReadOnly))
 							{
@@ -1852,7 +1948,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 
 								PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
 							}
-							ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 150.0f * scale);
+							ImGui::SetCursorPosX(chocoboJumpEditX);
 							ImGui::SetNextItemWidth(150.0f * scale);
 							ImGui::InputFloat("Edit Chocobo Jump Height", &val_Jump, 0.0f, 0.0f, "%.3f");
 							ImGui::SameLine();
@@ -1862,54 +1958,74 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							{
 								PlayToggleSound(choc_Freeze);
 							}
-							ImGui::Unindent(42.0f);
+							align_text(nullptr, TextAlignment::EndChildren);
 						}
 					}
 					ImGui::NewLine();
 
+					align_text("Alt+Numpad 8");
 					if (ImGui::Checkbox("Car Speed", &car_Flag))
 					{
 						PlayToggleSound(car_Flag);
 					}
 					ImGui::SameLine();
 					HelpMarker("Car Speed controls:\nSuper Speed - R\nSuper Brakes - G\nYou need to pick up a bit of speed/momentum (while pressing the hotkey) for it to start working.");
-					align_text("Alt+Numpad 8", ImGui::GetContentRegionAvail().x);
 					
+					align_text("Alt+Numpad 9");
 					if (ImGui::Checkbox("Infinite Gas", &fuel_Flag))
 					{
 						PlayToggleSound(fuel_Flag);
 					}
-					align_text("Alt+Numpad 9", ImGui::GetContentRegionAvail().x);
 
+					align_text(nullptr, TextAlignment::EndTab);
 					ImGui::EndTabItem();
 				}
 
 				if (ImGui::BeginTabItem("Actor"))
 				{
+					align_text(nullptr, TextAlignment::BeginTab);
 					RenderEntitySpawnerTab(scale, dll_handle);
+					align_text(nullptr, TextAlignment::EndTab);
 					ImGui::EndTabItem();
 				}
 
 				if (ImGui::BeginTabItem("Misc"))
 				{
+					align_text(nullptr, TextAlignment::BeginTab);
+					align_text("Alt+Home");
+					if (ImGui::Button("Deactivate All Cheats"))
+					{
+						deactivate_All();  // Deactivate all cheats/checkboxes
+
+						PlaySoundA(MAKEINTRESOURCEA(101), dll_handle, SND_RESOURCE | SND_ASYNC);
+					}
+					ImGui::SameLine();
+					HelpMarker("If you experience crashes during loading screens, try deactivating all cheats before going through one.");
+
+                    align_text("Ctrl+Alt+Home");
+                    if (ImGui::Checkbox("Disable All Hotkeys", &disableAllHotkeys))
+                        PlayToggleSound(disableAllHotkeys);
+                    ImGui::NewLine();
 					fontManager.FontCombo(dll_handle);
 					fontManager.ColorControls(dll_handle);
+					align_text(nullptr, TextAlignment::EndTab);
 					ImGui::EndTabItem();
 				}
 
 				if (ImGui::BeginTabItem("Notes"))
 				{
+					align_text(nullptr, TextAlignment::BeginTab);
 					ImGui::Text("If you experience crashes during loading screens, try deactivating all cheats before going through one.");
+					align_text(nullptr, TextAlignment::EndTab);
 					ImGui::EndTabItem();
 				}
 
 				ImGui::EndTabBar();
 			}
 			ImGui::PopStyleColor();
-			ImGui::PopStyleColor(appearanceStyleColorCount);
-
-			ImGui::End();
 		}
+        ImGui::PopStyleColor(appearanceStyleColorCount);
+        ImGui::End();
 	}
 	ImGui::EndFrame();
 	ImGui::Render();
@@ -1942,12 +2058,17 @@ DWORD __stdcall EjectThread(LPVOID lpParameter)
 {
 	Sleep(750);
 	TrainerLog::Close();
+    TrainerRenderGate::WaitForCalls();
+    if (MH_Uninitialize() != MH_OK) return 0;
     FreeLibraryAndExitThread(dll_handle, 0);
 	return 0;
 }
 
 void Shutdown()
 {
+    movementInputAllowed = 0;
+    RestorePlayerSpeedOverride();
+    StopTrainerInputCapture(); // Restore devices/cursor before removing input hooks.
     TrainerLog::Write("Shutdown requested; restoring trainer hooks and rendering state.");
     TrainerLog::Flush();
 	fontManager.SaveConfiguration();
@@ -1956,10 +2077,7 @@ void Shutdown()
 	{
 		return;
 	}
-	if (TRAINER_LOG_STATUS("MH_Uninitialize", MH_Uninitialize()) != MH_OK)
-	{
-		return;
-	}
+	TrainerRenderGate::RetireAll();
 	ReleaseTrainerXInputModule(); // Release XInput only if this trainer loaded it.
 
 	// Prevent game threads from executing hooks while their bytes are restored.
@@ -2038,7 +2156,7 @@ void Shutdown()
 	// Restore Player Speed back //
 	if (physics_Base)
 	{
-		*reinterpret_cast<float*>((uintptr_t)physics_Base + 0x88) = 1.0f;
+		// RestorePlayerSpeedOverride already restored the captured native value.
 	}
 
 	// Get View Angles hook
@@ -2079,6 +2197,7 @@ void Shutdown()
 
 	ResumeProcessThreads(suspendedThreads);
 
+	TrainerMenuInput::SetReady(false);
 	ImGui_ImplDX11_Shutdown();
 	ImGui_ImplWin32_Shutdown();
 	ImGui::DestroyContext();
@@ -2120,7 +2239,7 @@ int WINAPI main()
 		return 1;
 	}
 
-	if (TRAINER_LOG_STATUS("MH_CreateHook detour_present", MH_CreateHook(reinterpret_cast<void**>(p_present_target), &detour_present, reinterpret_cast<void**>(&p_present))) != MH_OK) {
+	if (TRAINER_LOG_STATUS("MH_CreateHook detour_present", MH_CreateHook(reinterpret_cast<void**>(p_present_target), TrainerRenderGate::Create(reinterpret_cast<void*>(p_present_target), reinterpret_cast<void*>(&detour_present), 3), reinterpret_cast<void**>(&p_present))) != MH_OK) {
 		TRAINER_LOG_STATUS("MH_Uninitialize", MH_Uninitialize());
 		ReleaseTrainerXInputModule(); // Undo input setup on render-hook failure.
 		return 1;
@@ -2146,6 +2265,7 @@ int WINAPI main()
 			Detach_ImGui = true;
 			break;
 		}
+		UpdateTrainerMovementGuard();
 		Sleep(10);
 	}
 }

@@ -93,6 +93,10 @@ extern "C"
     extern bool movement_Flag;
     extern uintptr_t physics_Base;
     extern bool speed1_Freeze;
+    extern volatile BYTE movementInputAllowed;
+    extern uintptr_t speed1OverrideBase;
+    extern float speed1OriginalValue;
+    extern float speed1AppliedValue;
     extern float speed_Value;
 
     // Get View Angles
@@ -132,11 +136,6 @@ extern "C"
 
     void Shutdown(); // declare function prototype here because Shutdown function is located under Endscene one
 
-    // Entity spawner callback called by the TimeOfDay assembly hook.
-    void ProcessMonsterSpawnOnGameThread();
-    // Actor tab implemented in EntitySpawner.cpp.
-    void RenderEntitySpawnerTab(float scale, HINSTANCE dll_handle);
-
     // Declare the ASM functions
     void Godmode_OHK();
     void Godmode_MaxHealth();
@@ -170,8 +169,10 @@ extern LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam
 
 // Trainer input capture implemented in InputCapture.cpp.
 extern bool show;
+extern HWND window;
 bool CreateInputHooks(HINSTANCE instance);
 void ReleaseTrainerXInputModule();
+void StopTrainerInputCapture();
 void InstallTrainerInputWndProc(HWND window);
 void RestoreTrainerInputWndProc(HWND window);
 void HandleTrainerMenuHotkey();
