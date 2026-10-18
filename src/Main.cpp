@@ -1983,7 +1983,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 
 				if (ImGui::BeginTabItem("Actor"))
 				{
-					align_text(nullptr, TextAlignment::BeginTab);
+					align_text(nullptr, TextAlignment::BeginTabNoHotkeys);
 					RenderEntitySpawnerTab(scale, dll_handle);
 					align_text(nullptr, TextAlignment::EndTab);
 					ImGui::EndTabItem();
@@ -2014,8 +2014,8 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 
 				if (ImGui::BeginTabItem("Notes"))
 				{
-					align_text(nullptr, TextAlignment::BeginTab);
-					ImGui::Text("If you experience crashes during loading screens, try deactivating all cheats before going through one.");
+					align_text(nullptr, TextAlignment::BeginTabNoHotkeys);
+					ImGui::TextWrapped("If you experience crashes during loading screens, try deactivating all cheats before going through one.");
 					align_text(nullptr, TextAlignment::EndTab);
 					ImGui::EndTabItem();
 				}
@@ -2066,6 +2066,8 @@ DWORD __stdcall EjectThread(LPVOID lpParameter)
 
 void Shutdown()
 {
+    if (!PrepareEntitySpawnerShutdown())
+        return; // Keep the update hook installed until native spawn cleanup completes.
     movementInputAllowed = 0;
     RestorePlayerSpeedOverride();
     StopTrainerInputCapture(); // Restore devices/cursor before removing input hooks.

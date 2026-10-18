@@ -1,6 +1,7 @@
 #include <Windows.h>
 #include "globals.h"
 #include "EntitySpawner.h"
+#include "TrainerLog.h"
 #include "TrainerLayout.h"
 #include "entity_catalog.h"
 #include "../ext/ImGui/imgui.h"
@@ -63,6 +64,30 @@ struct MonsterSpawnRequest
 };
 
 static MonsterSpawnRequest monsterSpawn{};
+static SRWLOCK monsterSpawnLock = SRWLOCK_INIT;
+static std::atomic<bool> spawnShutdownRequested{ false };
+static bool spawnShutdownComplete{}; // Protected by monsterSpawnLock.
+
+// Native callbacks never wait on the render thread or recursively enter setup.
+struct SpawnLock
+{
+	bool acquired = TryAcquireSRWLockExclusive(&monsterSpawnLock) != FALSE;
+	~SpawnLock() { if (acquired) ReleaseSRWLockExclusive(&monsterSpawnLock); }
+};
+
+static bool IsSpawnBusy(MonsterSpawnState state)
+{
+	return state == MonsterSpawnState::QueuedForGameThread ||
+		state == MonsterSpawnState::LoadingResource ||
+		state == MonsterSpawnState::WaitingForCharacter ||
+		state == MonsterSpawnState::WaitingForActor;
+}
+
+static bool IsActorReferenceValid(void* reference)
+{
+	using IsValidFn = bool(__fastcall*)(void*);
+	return reinterpret_cast<IsValidFn>(moduleBase + 0x63AD750)(reference);
+}
 
 static uintptr_t GetCharacterResourceManager()
 {
@@ -133,14 +158,11 @@ static bool BeginDefaultActorTeamRequest()
 	if (!requestManager)
 		return false;
 
-	using AllocateFn = void* (__fastcall*)(size_t);
-	using ConstructDefaultTeamRequestFn = void* (__fastcall*)(void*);
+	using CreateDefaultTeamRequestFn = void* (__fastcall*)();
 	using SubmitActorRequestFn = uint32_t* (__fastcall*)(uintptr_t, uint32_t*, void*, uintptr_t);
 
-	void* storage = reinterpret_cast<AllocateFn>(moduleBase + 0xD953B0)(0x28);
-	if (!storage)
-		return false;
-	void* request = reinterpret_cast<ConstructDefaultTeamRequestFn>(moduleBase + 0x61BAC40)(storage);
+	// The engine factory owns allocation (including its native tag) and construction.
+	void* request = reinterpret_cast<CreateDefaultTeamRequestFn>(moduleBase + 0x65F5290)();
 	if (!request)
 		return false;
 
@@ -173,7 +195,10 @@ static bool CompleteDefaultActorTeamSetup()
 		const uintptr_t result = reinterpret_cast<GetRequestResultFn>(moduleBase + 0x5BA3B20)(
 			requestManager, &monsterSpawn.requestId);
 		if (!result)
+		{
+			monsterSpawn.error = "The game could not create the entity's ActorTeam.";
 			return false;
+		}
 
 		// Promote the borrowed result to the same persistent ActorReference held
 		// by SequenceActionSCActorCreate between its separate update stages.
@@ -225,6 +250,7 @@ static bool CompleteDefaultActorTeamSetup()
 		if (activateTeam(actorTeam))
 			*reinterpret_cast<uint8_t*>(actorTeam + 0x1B69) = 0;
 		monsterSpawn.actorTeamConfigured = true;
+		TrainerLog::Write("Spawn stage: ActorTeam configured.");
 		return false; // Separate ActorTeam configuration from membership setup.
 	}
 
@@ -246,6 +272,7 @@ static bool CompleteDefaultActorTeamSetup()
 		using StartGroupFn = void(__fastcall*)(uintptr_t);
 		reinterpret_cast<StartGroupFn>(moduleBase + 0x5E08F50)(monsterSpawn.actorTeam);
 		monsterSpawn.actorTeamMemberAdded = true;
+		TrainerLog::Write("Spawn stage: native group membership started.");
 		return false; // Match native group setup followed by a later battle-assignment stage.
 	}
 
@@ -323,6 +350,7 @@ static bool CompleteDefaultActorTeamSetup()
 			monsterSpawn.error = "Native battle creation failed.";
 			return false;
 		}
+		TrainerLog::Write("Spawn stage: native battle created; preset=%08X.", monsterSpawn.battleParameterId);
 	}
 	const uintptr_t associationTeam = resolveBattle(battleManager, monsterSpawn.battleTeamId);
 	if (!associationTeam || associationTeam != monsterSpawn.battleTeam ||
@@ -404,7 +432,15 @@ static void FinishMonsterSpawn(MonsterSpawnState state, const char* error = null
 	if (releaseRequest)
 		ReleaseCompletedActorRequest();
 	ReleaseCharacterResource();
+	if (state == MonsterSpawnState::Failed)
+	{
+		ReleaseActorTeamReference();
+		ReleaseSpawnedActorReference();
+		monsterSpawn.spawnedActor = 0;
+	}
 	monsterSpawn.error = error ? error : "";
+	TrainerLog::Write("Spawn finished: state=%u; battle=%u.",
+		static_cast<unsigned>(state), monsterSpawn.battleTeamId != 0);
 	monsterSpawn.state.store(state, std::memory_order_release);
 }
 
@@ -423,10 +459,11 @@ static std::string MakeCharacterEntryPath(const char* monsterId)
 static bool QueueMonsterSpawn(const char* monsterId, uint32_t characterEntryFixId,
 	const char* displayName, uint32_t parameterOverrideId)
 {
+	SpawnLock lock;
+	if (!lock.acquired || spawnShutdownRequested.load(std::memory_order_acquire))
+		return false;
 	const MonsterSpawnState state = monsterSpawn.state.load(std::memory_order_acquire);
-	if (state == MonsterSpawnState::QueuedForGameThread || state == MonsterSpawnState::LoadingResource ||
-		state == MonsterSpawnState::WaitingForCharacter ||
-		state == MonsterSpawnState::WaitingForActor)
+	if (IsSpawnBusy(state))
 		return false;
 
 	monsterSpawn.spawnedActor = 0;
@@ -451,6 +488,7 @@ static bool QueueMonsterSpawn(const char* monsterId, uint32_t characterEntryFixI
 		return false;
 	}
 	monsterSpawn.state.store(MonsterSpawnState::QueuedForGameThread, std::memory_order_release);
+	TrainerLog::Write("Spawn queued: entry=%08X; override=%08X.", characterEntryFixId, parameterOverrideId);
 	return true;
 }
 
@@ -614,6 +652,11 @@ static void QueueLoadedMonster(void* characterEntry)
 	void* request = reinterpret_cast<ConstructCharacterRequestFn>(moduleBase + 0x61B54D0)(
 		storage, characterEntry, actorType, contextId, position, ownerRotation,
 		&spawnScale, monsterSpawn.parameterOverrideId, 0, sourceReference);
+	if (!request)
+	{
+		FinishMonsterSpawn(MonsterSpawnState::Failed, "Could not construct the entity request.", false);
+		return;
+	}
 	// Arg8 initializes request+0x60. The native ecology spawner fills this
 	// same field from its character record+0x148. Use the parameter-row ID,
 	// which resolves the Rogue name and stats, rather than a name-table key.
@@ -663,6 +706,11 @@ static void UpdateMonsterSpawnRequest()
 		using MakeActorReferenceFn = void(__fastcall*)(void*, uintptr_t);
 		reinterpret_cast<MakeActorReferenceFn>(moduleBase + 0x5DC4060)(
 			monsterSpawn.spawnedActorReference, result);
+		if (!IsActorReferenceValid(monsterSpawn.spawnedActorReference))
+		{
+			FinishMonsterSpawn(MonsterSpawnState::Failed, "The created entity reference is no longer valid.");
+			return;
+		}
 		const uintptr_t control = *reinterpret_cast<uintptr_t*>(monsterSpawn.spawnedActorReference + 8);
 		using ResolveActorReferenceFn = uintptr_t(__fastcall*)(void*);
 		monsterSpawn.spawnedActor = control ? *reinterpret_cast<uintptr_t*>(control + 8) :
@@ -702,9 +750,10 @@ static void UpdateMonsterSpawnRequest()
 	}
 	if (state == MonsterSpawnState::WaitingForActor)
 	{
-		if (!monsterSpawn.spawnedActor)
+		if (!monsterSpawn.spawnedActor || !IsActorReferenceValid(monsterSpawn.spawnedActorReference) ||
+			(monsterSpawn.actorTeamConfigured && !IsActorReferenceValid(monsterSpawn.actorTeamReference)))
 		{
-			FinishMonsterSpawn(MonsterSpawnState::Failed, "Created actor was lost before team registration.", false);
+			FinishMonsterSpawn(MonsterSpawnState::Failed, "Created actor or team was lost before battle registration.");
 			return;
 		}
 
@@ -732,7 +781,7 @@ static void UpdateMonsterSpawnRequest()
 			FinishMonsterSpawn(MonsterSpawnState::Failed,
 				monsterSpawn.actorTeamConfigured
 					? "Timed out waiting for native group/battle membership."
-					: "Timed out creating/configuring the monster's native ActorTeam.", false);
+					: "Timed out creating/configuring the monster's native ActorTeam.");
 		}
 		return;
 	}
@@ -740,12 +789,50 @@ static void UpdateMonsterSpawnRequest()
 
 extern "C" void ProcessMonsterSpawnOnGameThread()
 {
+	SpawnLock lock;
+	if (!lock.acquired)
+		return;
+	if (spawnShutdownRequested.load(std::memory_order_acquire))
+	{
+		if (!spawnShutdownComplete)
+		{
+			ReleaseCompletedActorRequest();
+			ReleaseCharacterResource();
+			ReleaseActorTeamReference();
+			ReleaseSpawnedActorReference();
+			monsterSpawn.spawnedActor = 0;
+			monsterSpawn.state.store(MonsterSpawnState::Idle, std::memory_order_release);
+			spawnShutdownComplete = true;
+			TrainerLog::Write("Spawn shutdown: native request and references released on update callback.");
+		}
+		return;
+	}
 	const MonsterSpawnState state = monsterSpawn.state.load(std::memory_order_acquire);
 	if (state == MonsterSpawnState::QueuedForGameThread)
 		BeginMonsterSpawnOnGameThread();
 	else if (state == MonsterSpawnState::LoadingResource || state == MonsterSpawnState::WaitingForCharacter ||
 		state == MonsterSpawnState::WaitingForActor)
 		UpdateMonsterSpawnRequest();
+	const MonsterSpawnState next = monsterSpawn.state.load(std::memory_order_acquire);
+	if (state != next)
+		TrainerLog::Write("Spawn transition: %u -> %u.", static_cast<unsigned>(state), static_cast<unsigned>(next));
+}
+
+bool PrepareEntitySpawnerShutdown()
+{
+	spawnShutdownRequested.store(true, std::memory_order_release);
+	SpawnLock lock;
+	if (!lock.acquired)
+		return false;
+	// Nothing native to release on a trainer that never spawned anything.
+	if (!IsSpawnBusy(monsterSpawn.state.load(std::memory_order_acquire)) &&
+		monsterSpawn.requestId == 0xFFFFFFFF && !monsterSpawn.resourceHandle &&
+		!*reinterpret_cast<uint32_t*>(monsterSpawn.spawnedActorReference) &&
+		!*reinterpret_cast<uintptr_t*>(monsterSpawn.spawnedActorReference + 8) &&
+		!*reinterpret_cast<uint32_t*>(monsterSpawn.actorTeamReference) &&
+		!*reinterpret_cast<uintptr_t*>(monsterSpawn.actorTeamReference + 8))
+		spawnShutdownComplete = true;
+	return spawnShutdownComplete;
 }
 
 void RenderEntitySpawnerTab(float scale, HINSTANCE dll_handle)
@@ -759,14 +846,21 @@ void RenderEntitySpawnerTab(float scale, HINSTANCE dll_handle)
 	static int category = 0;
 	static bool includeVariants = false;
 	static ImGuiTextFilter entityFilter;
-	const MonsterSpawnState spawnState = monsterSpawn.state.load(std::memory_order_acquire);
-	const bool busy = spawnState == MonsterSpawnState::QueuedForGameThread ||
-		spawnState == MonsterSpawnState::LoadingResource ||
-		spawnState == MonsterSpawnState::WaitingForCharacter ||
-		spawnState == MonsterSpawnState::WaitingForActor;
+	struct Status { MonsterSpawnState state{}; std::string name, error; };
+	static Status status;
+	if (TryAcquireSRWLockShared(&monsterSpawnLock))
+	{
+		status.state = monsterSpawn.state.load(std::memory_order_acquire);
+		status.name = monsterSpawn.displayName;
+		status.error = monsterSpawn.error;
+		ReleaseSRWLockShared(&monsterSpawnLock);
+	}
+	const MonsterSpawnState spawnState = status.state;
+	const bool busy = IsSpawnBusy(spawnState);
 
 	ImGui::TextUnformatted("Spawn an entity");
 	ImGui::TextDisabled("Choose an entry, then spawn it near your character.");
+	ImGui::TextWrapped("Warning: entity spawning has not been fully tested. Some entries may crash the game or behave unexpectedly.");
 	static const char* categoryChoices[] = {
 		"All entities", "Monsters", "Daemons", "Soldiers", "Bosses",
 		"Other enemies", "Wildlife", "People", "Story characters",
@@ -811,10 +905,16 @@ void RenderEntitySpawnerTab(float scale, HINSTANCE dll_handle)
 	ImGui::EndChild();
 	const CatalogEntity& selected = kEntityCatalog[selectedEntity];
 	ImGui::Text("Selected: %s", selected.name);
-	ImGui::TextDisabled("Other entries have not been tested yet; large or scene-specific ones may fail.");
 	if (std::strcmp(selected.path,
-		"character/bo/bo10/entry/bo10_000_garuda.ebex") == 0)
+		"character/bo/bo10/entry/bo10_000_garuda.ebex") == 0 ||
+		std::strcmp(selected.path,
+		"character/bo/bo10/entry/bo10_000ex_garuda.ebex") == 0 ||
+		std::strcmp(selected.path,
+		"character/sm/sm40/entry/sm40_000_newgaruda.ebex") == 0)
 		ImGui::TextWrapped("Garuda uses her quest arena during some attacks and may leave this area.");
+	if (std::strcmp(selected.path,
+		"character/nh/nh04/entry/nh04_010_player.ebex") == 0)
+		ImGui::TextWrapped("Warning: this Player entry (Luna) has been reported to crash the game when spawned.");
 
 	if (busy)
 		ImGui::BeginDisabled();
@@ -834,8 +934,8 @@ void RenderEntitySpawnerTab(float scale, HINSTANCE dll_handle)
 	case MonsterSpawnState::WaitingForCharacter: ImGui::TextUnformatted("Creating entity..."); break;
 	case MonsterSpawnState::WaitingForActor: ImGui::TextUnformatted("Finishing spawn..."); break;
 	case MonsterSpawnState::Succeeded:
-		ImGui::Text("Spawned %s.", monsterSpawn.displayName.c_str());
+		ImGui::Text("Spawned %s.", status.name.c_str());
 		break;
-	case MonsterSpawnState::Failed: ImGui::TextWrapped("Spawn failed: %s", monsterSpawn.error.c_str()); break;
+	case MonsterSpawnState::Failed: ImGui::TextWrapped("Spawn failed: %s", status.error.c_str()); break;
 	}
 }

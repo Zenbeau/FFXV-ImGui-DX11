@@ -350,11 +350,11 @@ static bool ShouldToggleTrainerMenu(HWND window)
     const bool connected = (ImGui::GetIO().BackendFlags & ImGuiBackendFlags_HasGamepad) != 0;
 #if IMGUI_VERSION_NUM >= 18700
     const bool left = connected && ImGui::IsKeyDown(ImGuiKey_GamepadL3);
-    const bool right = connected && ImGui::IsKeyDown(ImGuiKey_GamepadR3);
+    const bool right = connected && ImGui::IsKeyDown(ImGuiKey_GamepadR1);
 #else
     const unsigned int buttons = ImGui_ImplWin32_GetGamepadButtons();
     const bool left = connected && (buttons & 0x0040) != 0;
-    const bool right = connected && (buttons & 0x0080) != 0;
+    const bool right = connected && (buttons & 0x0200) != 0;
 #endif
     if (!left && !right)
         chordLatched = false;

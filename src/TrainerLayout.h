@@ -3,9 +3,9 @@
 #include <cmath>
 #include <algorithm>
 
-enum class TextAlignment { BeginTab, Hotkey, BeginChildren, EndChildren, EndTab };
+enum class TextAlignment { BeginTab, BeginTabNoHotkeys, Hotkey, BeginChildren, EndChildren, EndTab };
 
-// One helper aligns every row and tab to the widest shortcut in the entire menu.
+// Tabs with hotkeys share a shortcut column; tabs without hotkeys start at the left margin.
 inline void align_text(const char* text = nullptr,
     TextAlignment operation = TextAlignment::Hotkey)
 {
@@ -13,7 +13,7 @@ inline void align_text(const char* text = nullptr,
     static float controlOffset = 0.0f;
     static float childOffset = 0.0f;
     static float childIndent = 0.0f;
-    if (operation == TextAlignment::BeginTab)
+    if (operation == TextAlignment::BeginTab || operation == TextAlignment::BeginTabNoHotkeys)
     {
         hotkeyStartX = ImGui::GetCursorPosX();
         childOffset = 0.0f;
@@ -50,7 +50,7 @@ inline void align_text(const char* text = nullptr,
         for (const char* hotkey : menuHotkeys)
             width = (std::max)(width, ImGui::CalcTextSize(hotkey).x);
         const float gap = (std::max)(ImGui::GetStyle().ItemSpacing.x * 2.0f, ImGui::GetFontSize() * 0.65f);
-        controlOffset = width > 0.0f ? std::ceil(width + gap) : 0.0f;
+        controlOffset = operation == TextAlignment::BeginTab && width > 0.0f ? std::ceil(width + gap) : 0.0f;
         // Native trees and explicit checkbox expansions use the same indentation.
         ImGui::PushStyleVar(ImGuiStyleVar_IndentSpacing, childIndent);
         if (controlOffset > 0.0f)
